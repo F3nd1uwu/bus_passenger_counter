@@ -18,7 +18,7 @@ HEAVY_OPS = {"Conv", "ConvTranspose", "FusedConv", "NhwcFusedConv", "Gemm",
              "MatMul", "FusedMatMul"}
 
 
-def check_model(path, threads, prefix, *, image_size=None):
+def check_model(path, threads, prefix, *, image_size=None, video=None):
     session = onnx_session(path, threads, "cuda", profile_prefix=prefix)
     try:
         model_input, = session.get_inputs()
@@ -34,6 +34,8 @@ def check_model(path, threads, prefix, *, image_size=None):
         outputs = session.run(None, {model_input.name: np.zeros(shape, dtype=np.float32)})
         if not all(np.isfinite(output).all() for output in outputs):
             raise RuntimeError(f"CUDA model returned non-finite output: {path}")
+        if video is not None:
+            check_video(video)
     finally:
         profile = Path(session.end_profiling())
     with profile.open(encoding="utf-8") as stream:
@@ -46,21 +48,22 @@ def check_model(path, threads, prefix, *, image_size=None):
     return Counter(node["provider"] for node in nodes if "provider" in node)
 
 
+def check_video(video):
+    source_kind(str(video))
+    capture = open_capture(video, "nvdec")
+    try:
+        ok, frame = capture.read()
+        if not ok:
+            raise RuntimeError("NVDEC test input did not produce a frame")
+        print(f"NVDEC with ONNX CUDA active: {frame.shape[1]}×{frame.shape[0]} BGR")
+    finally:
+        capture.release()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--video", type=Path, help="Also verify NVDEC and download a frame from a local recording")
     args = parser.parse_args()
-    if args.video:
-        source_kind(str(args.video))
-        capture = open_capture(args.video, "nvdec")
-        try:
-            ok, frame = capture.read()
-            if not ok:
-                raise RuntimeError("NVDEC test input did not produce a frame")
-            print(f"NVDEC: {frame.shape[1]}×{frame.shape[0]} BGR")
-        finally:
-            capture.release()
-
     cfg = apply_profile(replace(Settings.from_env(), DEVICE="cpu", CPU_DETECTOR_BACKEND="onnx",
                                 ONNX_INFERENCE_BACKEND="cuda"), "test2")
     models = ((cfg.MODEL_PATH, cfg.IMAGE_SIZE), (cfg.REID_MODEL_PATH, None),
@@ -68,7 +71,8 @@ def main():
     with TemporaryDirectory(prefix="archive-cuda-") as directory:
         for index, (model, image_size) in enumerate(models):
             providers = check_model(cfg.path(model), cfg.CPU_THREADS,
-                                    Path(directory) / f"model-{index}", image_size=image_size)
+                                    Path(directory) / f"model-{index}", image_size=image_size,
+                                    video=args.video if index == 0 else None)
             print(f"{Path(model).name}: {dict(providers)}")
 
 

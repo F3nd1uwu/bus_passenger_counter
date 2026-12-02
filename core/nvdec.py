@@ -35,7 +35,12 @@ class NvdecCapture:
         try:
             self.container = av.open(
                 self.source,
-                hwaccel=HWAccel("cuda", allow_software_fallback=False, is_hw_owned=True),
+                # PyAV otherwise uses the primary context for device-owned frames.
+                # ONNX Runtime can already have opened it with different flags.
+                hwaccel=HWAccel(
+                    "cuda", allow_software_fallback=False, is_hw_owned=True,
+                    options={"primary_ctx": "0"},
+                ),
             )
             video_streams = self.container.streams.video
             if not video_streams:

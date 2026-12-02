@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "b0df4450366037f4574dd30c879b83b2c85b7e29",
+  "source_commit": "04e8adeab2814cab9610b4839a17a3d7df589c3d",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
@@ -132,8 +132,8 @@
       "bytes": 376
     },
     "core/nvdec.py": {
-      "sha256": "9ffb1a9b9ce5f9c0a6cb252e2146550ac9b56d4ff59f897f3be629080e32b6a8",
-      "bytes": 4728
+      "sha256": "0d05dca67b4acaf3dee7bac14c3203cd507d522b7e8eb9ff4a482b9e6e823f89",
+      "bytes": 4980
     },
     "core/onnx_runtime.py": {
       "sha256": "5c79ad726bdd2a95cf15a78a8e60714e638f64b5abfe0221e594883650db1a98",
@@ -312,8 +312,8 @@
       "bytes": 33019
     },
     "tools/check_archive_cuda.py": {
-      "sha256": "49fbaeb99c61f56d9b3ba6c2357f935b7816f59334cc81a8e0c885750690a917",
-      "bytes": 3468
+      "sha256": "6e95ba3e1b142bd3ca628341a72414f18758416971ef0f708ee1828126473d8d",
+      "bytes": 3601
     },
     "tools/review_clock_map.py": {
       "sha256": "4f09c8907e946463a6b87a1ffbc0b40e2f203539a8b25919ec0a0663eab8965a",
