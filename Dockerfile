@@ -7,7 +7,7 @@ WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 libglib2.0-0 libgomp1 \
     && rm -rf /var/lib/apt/lists/*
-# CPU is the default deployment. A GPU override needs compatible CUDA wheels.
+# PyTorch preprocesses frames and performs NMS on CPU, including in the archive GPU image.
 RUN pip install --no-cache-dir --no-deps --index-url https://download.pytorch.org/whl/cpu \
     torch==2.15.0 torchvision==0.29.2
 COPY requirements.txt .

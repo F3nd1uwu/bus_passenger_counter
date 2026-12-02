@@ -128,6 +128,9 @@ class ProcessingJob(models.Model):
     processing_fps = models.FloatField(default=0)
     error = models.CharField(max_length=300, blank=True)
     clock_note = models.CharField(max_length=300, blank=True)
+    archive_sha256 = models.CharField(max_length=64, blank=True, db_index=True)
+    archive_day = models.DateField(null=True, blank=True)
+    archive_runs = models.PositiveIntegerField(default=0)
 
     @property
     def progress_percent(self):
@@ -138,5 +141,6 @@ class ProcessingJob(models.Model):
     @property
     def phase_label(self):
         return {'waiting': 'Ожидает свободного обработчика', 'starting': 'Запуск',
+                'preparing_clock': 'Проверка экранного времени',
                 'clock': 'Проверка экранного времени', 'processing': 'Подсчёт пассажиров',
                 'syncing': 'Сохранение результатов в базе'}.get(self.phase, '')

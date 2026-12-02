@@ -8,6 +8,20 @@ from urllib.parse import urlsplit
 import cv2
 
 
+def open_capture(source, backend):
+    if backend == "nvdec":
+        from core.nvdec import NvdecCapture
+
+        return NvdecCapture(source)
+    if backend != "opencv":
+        raise ValueError(f"Unsupported video decode backend: {backend}")
+    cap = cv2.VideoCapture(str(source))
+    if not cap.isOpened():
+        cap.release()
+        raise ValueError("Cannot open video file")
+    return cap
+
+
 def source_kind(source, requested="auto"):
     scheme = urlsplit(str(source)).scheme.lower()
     if requested not in {"auto", "file"} or (scheme and not (len(scheme) == 1 and str(source)[1:3] in {":/", ":\\"})) or str(source).startswith(("//", "\\\\")):
@@ -67,11 +81,7 @@ class VideoSource:
         self.last_video_seconds = -1.0
 
     def _open(self):
-        self.cap = cv2.VideoCapture()
-        opened = self.cap.open(self.source)
-        if not opened:
-            self.close()
-            raise ValueError("Cannot open video file")
+        self.cap = open_capture(self.source, self.cfg.VIDEO_DECODE_BACKEND)
         fps = self.cap.get(cv2.CAP_PROP_FPS)
         if math.isfinite(fps) and fps > 0:
             self.fps = fps
@@ -136,7 +146,8 @@ class VideoSource:
         if not ok:
             expected = self.cap.get(cv2.CAP_PROP_FRAME_COUNT)
             self.close()
-            if math.isfinite(expected) and expected > 0 and self.index < expected - 2:
+            tolerance = 0 if self.cfg.VIDEO_DECODE_BACKEND == "nvdec" else 2
+            if math.isfinite(expected) and expected > 0 and self.index < expected - tolerance:
                 raise RuntimeError("Video decoding failed before EOF; checkpoint retained for retry")
             self.eof = True
             return None

@@ -1,6 +1,7 @@
 """One archive attempt. Invoked only by the local scheduler, never from HTTP."""
 import argparse
 from dataclasses import asdict, replace
+from datetime import datetime
 import hashlib
 import logging
 import os
@@ -8,6 +9,7 @@ from pathlib import Path
 import signal
 from threading import Event, Thread
 import time
+from zoneinfo import ZoneInfo
 
 from tools import archive_protocol as protocol
 from tools.archive_resources import ProcessLock
@@ -20,6 +22,10 @@ class ReviewRequired(Exception):
 def freeze_recipe(cfg, path):
     values = {k: v for k, v in asdict(cfg).items() if not k.startswith('DB_')
               and k not in ('CPU_THREADS', 'DETECTOR_CPU_THREADS', 'STATE_PATH', 'SYNC_INTERVAL_SEC', 'CHECKPOINT_INTERVAL_SEC')}
+    if values.get('ONNX_INFERENCE_BACKEND') == 'cpu':
+        values.pop('ONNX_INFERENCE_BACKEND')
+    if cfg.VIDEO_DECODE_BACKEND == 'opencv':
+        values.pop('VIDEO_DECODE_BACKEND', None)
     assets = ['MODEL_PATH', 'REID_MODEL_PATH', 'TRACKER_PATH', 'CLOCK_MODEL_PATH']
     if cfg.STAFF_MODE == 'model':
         assets.append('VEST_MODEL_PATH')
@@ -47,7 +53,9 @@ def prepare_clock(cfg, output, library):
         digest = sha256(cfg.path(cfg.VIDEO_SOURCE))
         candidates = list(Path(library).glob('*.clock.json')) if library else []
         for candidate in candidates:
-            if protocol.read(candidate).get('source_sha256') != digest:
+            metadata = protocol.read(candidate)
+            if (metadata.get('source_sha256') != digest
+                    or metadata.get('decode_backend', 'opencv') != cfg.VIDEO_DECODE_BACKEND):
                 continue
             try:
                 clock = ClockMap.load(candidate, cfg)
@@ -58,7 +66,10 @@ def prepare_clock(cfg, output, library):
         if not output.exists():
             build_current()
     try:
-        return ClockMap.load(output, cfg)
+        clock = ClockMap.load(output, cfg)
+        if clock.payload.get('decode_backend', 'opencv') != cfg.VIDEO_DECODE_BACKEND:
+            raise ReviewRequired('Карта времени создана другим декодером. Требуется исходная конфигурация.')
+        return clock
     except ValueError as error:
         # Upgrade only unstarted jobs rejected by an older strict builder.
         # Preserve the old map, OCR cache and every existing counter checkpoint.
@@ -95,10 +106,34 @@ def deliver_completed(cfg):
         db.close()
 
 
+def confirmed_day(clock, timezone):
+    if clock.payload.get('excluded_tail_frames', 0):
+        return None
+    last_frame = clock.end_frame - 1
+    boundary_frames = (0, last_frame)
+    observations = {row['frame']: row for row in clock.payload.get('observations', [])
+                    if row['frame'] in boundary_frames}
+    zone = ZoneInfo(timezone)
+    dates = set()
+    for frame in boundary_frames:
+        row = observations.get(frame)
+        if row is None or row.get('timestamp') is None:
+            return None
+        if row.get('chronology_review_required') or row.get('rejected_unconfirmed_jump'):
+            return None
+        mapped, _ = clock.at(frame, row['pts'])
+        verified = datetime.fromtimestamp(row['timestamp'], zone)
+        if abs(mapped.timestamp() - verified.timestamp()) > 1.5:
+            return None
+        dates.update((mapped.astimezone(zone).date(), verified.date()))
+    return next(iter(dates)).isoformat() if len(dates) == 1 else None
+
+
 def execute(spec):
     root = Path(spec['root'])
     attempt = Path(spec['attempt_dir'])
     token = spec['token']
+    stage = spec.get('stage')
     stop = Event()
     lease_lost = Event()
     lock = None
@@ -122,6 +157,7 @@ def execute(spec):
                 return
 
     outcome, error = 'retry', 'Обработчик завершился до сохранения результата.'
+    archive_details = {}
     try:
         lock = ProcessLock(root / 'worker.lock')
         for sig in (signal.SIGTERM, signal.SIGINT):
@@ -134,13 +170,34 @@ def execute(spec):
                       VIDEO_SOURCE=spec['source'], SOURCE_KIND='file', BUS_ID=spec['bus'], CAMERA_ID=spec['camera'],
                       STATE_PATH=str(root / 'counter.sqlite3'), CLOCK_MAP_PATH=str(root / 'clock.json'),
                       TIME_SOURCE='camera', VIDEO_START='', DEVICE='cpu', CPU_THREADS=spec['threads'],
-                      DETECTOR_CPU_THREADS=spec['threads'], CPU_DETECTOR_BACKEND=spec['backend'])
+                      DETECTOR_CPU_THREADS=spec['threads'], CPU_DETECTOR_BACKEND=spec['backend'],
+                      VIDEO_DECODE_BACKEND=spec.get('video_decode_backend', 'opencv'),
+                      ONNX_INFERENCE_BACKEND='cpu' if stage == 'clock' else spec.get('inference_backend', 'cpu'))
         cfg.validate()
-        freeze_recipe(cfg, root / 'recipe.json')
-        publish(phase='clock')
-        clock = prepare_clock(cfg, root / 'clock.json', spec.get('clock_library'))
+        if stage == 'count':
+            from core.camera_clock import ClockMap
+            try:
+                clock = ClockMap.load(root / 'clock.json', cfg)
+                if (clock.payload.get('decode_backend', 'opencv') != cfg.VIDEO_DECODE_BACKEND
+                        or clock.payload['source_sha256'] != spec['archive_sha256']
+                        or confirmed_day(clock, cfg.TIMEZONE) != spec['archive_day']):
+                    raise ValueError('Prepared recording evidence changed')
+            except (OSError, ValueError) as exception:
+                raise ReviewRequired('Файл или подтверждённая карта времени изменились.') from exception
+        else:
+            if stage is None:
+                freeze_recipe(cfg, root / 'recipe.json')
+            publish(phase='clock')
+            clock = prepare_clock(cfg, root / 'clock.json', spec.get('clock_library'))
         if lease_lost.is_set():
             raise InterruptedError
+        if stage == 'clock':
+            archive_details = dict(archive_sha256=clock.payload['source_sha256'],
+                                   archive_day=confirmed_day(clock, cfg.TIMEZONE))
+            outcome, error = 'clock_ready', ''
+            return
+        if stage == 'count':
+            freeze_recipe(cfg, root / 'recipe.json')
         publish(phase='processing', total_frames=clock.end_frame,
                 clock_note=('Время камеры восстанавливается по времени видео между читаемыми отметками. На склейках возможна погрешность.'
                             if clock.payload.get('clock_policy') == 'camera_with_media_fallback_v1' else ''))
@@ -168,7 +225,7 @@ def execute(spec):
         stop.set()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
-        protocol.write(attempt / 'result.json', dict(token=token, outcome=outcome, error=error))
+        protocol.write(attempt / 'result.json', dict(token=token, outcome=outcome, error=error, **archive_details))
         if lock:
             lock.close()
 

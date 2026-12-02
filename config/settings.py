@@ -23,6 +23,7 @@ class Settings:
     SOURCE_KIND: str = "auto"
     VIDEO_START: str = ""
     TIME_SOURCE: str = "camera"
+    VIDEO_DECODE_BACKEND: str = "opencv"
     CLOCK_MAP_PATH: str = ""
     CLOCK_MODEL_PATH: str = "models/camera_clock.onnx"
     CLOCK_ROI: str = "0.0125,0.0458333333333,0.2875,0.0875"
@@ -43,6 +44,7 @@ class Settings:
     DEVICE: str = "cpu"
     CPU_THREADS: int = 4
     CPU_DETECTOR_BACKEND: str = 'onnx'
+    ONNX_INFERENCE_BACKEND: str = "cpu"
     DETECTOR_CPU_THREADS: int = 0  # 0 inherits CPU_THREADS; scheduling only
     PERSON_CLASS_ID: int = 0
     CONFIDENCE: float = 0.10
@@ -127,8 +129,20 @@ class Settings:
                 raise ValueError(f"{name} must be positive")
         if self.FRAME_STRIDE > 4:
             raise ValueError("FRAME_STRIDE must be 1..4; validate counting before increasing it")
+        if self.VIDEO_DECODE_BACKEND not in {"opencv", "nvdec"}:
+            raise ValueError("VIDEO_DECODE_BACKEND must be opencv or nvdec")
         if self.CPU_DETECTOR_BACKEND not in {'onnx', 'openvino'}:
             raise ValueError('CPU_DETECTOR_BACKEND must be onnx or openvino')
+        if self.ONNX_INFERENCE_BACKEND not in {"cpu", "cuda"}:
+            raise ValueError("ONNX_INFERENCE_BACKEND must be cpu or cuda")
+        if self.ONNX_INFERENCE_BACKEND == "cuda":
+            if self.DEVICE != "cpu" or self.CPU_DETECTOR_BACKEND != "onnx":
+                raise ValueError("ONNX CUDA requires DEVICE=cpu and CPU_DETECTOR_BACKEND=onnx")
+            models = [self.MODEL_PATH, self.REID_MODEL_PATH]
+            if self.STAFF_MODE == "model":
+                models.append(self.VEST_MODEL_PATH)
+            if any(Path(model).suffix.lower() != ".onnx" for model in models):
+                raise ValueError("ONNX CUDA requires local ONNX detector, ReID and enabled vest weights")
         if self.DETECTOR_CPU_THREADS < 0:
             raise ValueError('DETECTOR_CPU_THREADS must be nonnegative')
         if self.CPU_DETECTOR_BACKEND == 'openvino' and (self.DEVICE != 'cpu' or self.path(self.MODEL_PATH).suffix.lower() != '.onnx'):

@@ -15,6 +15,7 @@ import cv2
 
 from config.settings import Settings
 from core.camera_clock import ClockMap, ClockRecognizer, DATE_PATTERN, parse_clock, sha256, write_json_atomic
+from core.video_source import open_capture
 from core.video_source import source_kind
 
 log = logging.getLogger(__name__)
@@ -135,7 +136,7 @@ def media_clock_segments(anchors, *, interval=5.):
     return segments, estimated, len(readable)
 
 
-def scan_crops(source, ranges, end, fps, roi):
+def scan_crops(source, ranges, end, fps, roi, backend="opencv"):
     """Decode from frame zero: random MP4 seeks can return a different image.
 
     Only the tiny clock ROI is retained. Presentation-time fallback matches the
@@ -150,7 +151,7 @@ def scan_crops(source, ranges, end, fps, roi):
             merged.append((start, finish))
     if not merged:
         return
-    cap = cv2.VideoCapture(str(source))
+    cap = open_capture(source, backend)
     previous, position = -1., 0
     try:
         for index in range(merged[-1][1] + 1):
@@ -187,11 +188,15 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
         raise ValueError('Expected a local video and a separate map output')
     recognizer = ClockRecognizer(cfg.path(cfg.CLOCK_MODEL_PATH), tuple(map(float, cfg.CLOCK_ROI.split(','))),
                                  min(2, cfg.CPU_THREADS))
-    cap = cv2.VideoCapture(str(source))
-    if not cap.isOpened():
-        raise ValueError('Cannot open clock-map input')
+    backend = cfg.VIDEO_DECODE_BACKEND
+    cap = open_capture(source, backend)
+    try:
+        fps, total = cap.get(cv2.CAP_PROP_FPS), int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    finally:
+        cap.release()
     cache_path = Path(output).with_suffix(".observations.json")
-    cache_key = dict(decoder='sequential_v2', source_sha256=sha256(source), model_sha256=sha256(cfg.path(cfg.CLOCK_MODEL_PATH)),
+    cache_key = dict(decoder='sequential_v2' if backend == 'opencv' else 'nvdec_sequential_v1',
+                     source_sha256=sha256(source), model_sha256=sha256(cfg.path(cfg.CLOCK_MODEL_PATH)),
                      roi=cfg.CLOCK_ROI, timezone=cfg.TIMEZONE, confidence=cfg.CLOCK_MIN_CONFIDENCE, end_frame=end_frame)
     observations = {}
     if cache_path.is_file():
@@ -218,7 +223,6 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
     crop_path = Path(output).with_suffix(".clock-crops.sqlite3")
     succeeded = False
     try:
-        fps, total = cap.get(cv2.CAP_PROP_FPS), int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
         if fps <= 0 or total <= 0:
             raise ValueError('Video needs valid frame count and FPS')
         end = total if end_frame is None else int(end_frame)
@@ -283,7 +287,7 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
                     missing_crops = sorted({frame for lo,hi in fine_ranges
                                             for frame in range(max(0,lo), min(end-1,hi)+1) if frame not in cached_frames})
                     count = 0
-                    for frame, pts, crop in scan_crops(source, [(i,i) for i in missing_crops], end, fps, roi):
+                    for frame, pts, crop in scan_crops(source, [(i,i) for i in missing_crops], end, fps, roi, backend):
                         if frame in cached_frames:
                             continue
                         packed = cv2.imencode('.png', crop, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1].tobytes()
@@ -310,7 +314,7 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
         missing_indices = [index for index in indices if index not in observations or
                            (observations[index]['timestamp'] is None and observations[index].get('time_text') is None)]
         if missing_indices:
-            for number, (index, pts, crop) in enumerate(scan_crops(source, [(i,i) for i in missing_indices], end, fps, roi)):
+            for number, (index, pts, crop) in enumerate(scan_crops(source, [(i,i) for i in missing_indices], end, fps, roi, backend)):
                 recognize(index, pts, crop)
                 if number % 100 == 0:
                     log.info('Sequential clock scan: %s/%s samples, frame %s', number + 1, len(missing_indices), index)
@@ -332,6 +336,7 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
                            model_sha256=sha256(cfg.path(cfg.CLOCK_MODEL_PATH)), timezone=cfg.TIMEZONE,
                            roi=list(map(float, cfg.CLOCK_ROI.split(','))), fps=fps, total_frames=total,
                            end_frame=end, excluded_tail_frames=total - end, sample_interval_seconds=interval,
+                           decode_backend=backend,
                            uncertainty_seconds=None, estimated_time_ranges=estimated,
                            bounded_camera_error=False, verified_anchor_count=verified, segments=segments,
                            observations=sorted(observations.values(), key=lambda row: row['frame']))
@@ -540,6 +545,7 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
                    'model_sha256': sha256(cfg.path(cfg.CLOCK_MODEL_PATH)), 'timezone': cfg.TIMEZONE,
                    'roi': list(map(float, cfg.CLOCK_ROI.split(','))), 'fps': fps, 'total_frames': total,
                    'end_frame': end, 'excluded_tail_frames': total - end, 'sample_interval_seconds': interval,
+                   'decode_backend': backend,
                    'uncertainty_seconds': 1.5, 'partial_hint_min_confidence': .70, 'segments': segments,
                    'observations': sorted(observations.values(), key=lambda row: row['frame'])}
         ClockMap(payload, allow_unreviewed=True)
@@ -550,7 +556,6 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
         succeeded = True
         return payload
     finally:
-        cap.release()
         if crop_db is not None:
             crop_db.close()
         if succeeded and crop_db is not None and crop_path.is_file():

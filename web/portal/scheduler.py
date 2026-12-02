@@ -1,8 +1,10 @@
 """Single-host dispatcher: durable queue + bounded isolated worker processes."""
+from datetime import date
 import logging
 import math
 import os
 from pathlib import Path
+import re
 import signal
 import subprocess
 import sys
@@ -32,6 +34,10 @@ class Scheduler:
         self.cpu = min(cpu_capacity(), float(os.environ.get('ARCHIVE_CPU_BUDGET', '3')))
         self.profile = os.environ.get('ARCHIVE_PROFILE', 'test2')
         self.backend = os.environ.get('ARCHIVE_DETECTOR_BACKEND', 'onnx')
+        self.inference_backend = os.environ.get('ARCHIVE_INFERENCE_BACKEND', 'cpu')
+        self.video_decode_backend = os.environ.get('ARCHIVE_VIDEO_DECODE_BACKEND', 'opencv')
+        parallel_days = os.environ.get('ARCHIVE_PARALLEL_CAMERA_DAYS', '0')
+        self.parallel_days = parallel_days == '1'
         self.clock_library = os.environ.get('ARCHIVE_CLOCK_LIBRARY', '')
         self.stall_timeout = int(os.environ.get('ARCHIVE_STALL_TIMEOUT_SEC', '300'))
         self.clock_timeout = int(os.environ.get('ARCHIVE_CLOCK_TIMEOUT_SEC', '7200'))
@@ -39,6 +45,12 @@ class Scheduler:
                 or min(self.stall_timeout, self.clock_timeout) < 30
                 or not math.isfinite(self.cpu) or self.cpu < self.threads or self.backend not in ('onnx', 'openvino')):
             raise ValueError('Invalid archive CPU/memory/worker configuration')
+        if parallel_days not in ('0', '1') or self.inference_backend not in ('cpu', 'cuda'):
+            raise ValueError('Invalid archive parallelism or inference backend')
+        if self.inference_backend == 'cuda' and self.backend != 'onnx':
+            raise ValueError('CUDA archive inference requires ARCHIVE_DETECTOR_BACKEND=onnx')
+        if self.video_decode_backend not in ('opencv', 'nvdec'):
+            raise ValueError('ARCHIVE_VIDEO_DECODE_BACKEND must be opencv or nvdec')
         self.active = {}
         self.stop = Event()
         self.last_cpu = cpu_times()
@@ -49,7 +61,13 @@ class Scheduler:
         token = str(job.token)
         spec = dict(root=str(root), attempt_dir=str(attempt), token=token, source=str(paths(job.upload)[1]),
                     bus=job.bus_id_snapshot, camera=job.camera_id_snapshot,
-                    threads=self.threads, profile=self.profile, backend=self.backend, clock_library=self.clock_library)
+                    threads=self.threads, profile=self.profile, backend=self.backend, clock_library=self.clock_library,
+                    inference_backend=self.inference_backend, video_decode_backend=self.video_decode_backend)
+        if job.phase == 'preparing_clock':
+            spec['stage'] = 'clock'
+        elif self.parallel_days:
+            spec.update(stage='count', archive_sha256=job.archive_sha256,
+                        archive_day=job.archive_day.isoformat() if job.archive_day else None)
         protocol.write(root / 'lease.json', dict(token=token, expires=time.monotonic()+60))
         protocol.write(attempt / 'spec.json', spec)
         stream = (attempt / 'worker.log').open('ab')
@@ -67,6 +85,7 @@ class Scheduler:
     def collect(self):
         for key, item in list(self.active.items()):
             job, process = item['job'], item['process']
+            preparing = job.phase == 'preparing_clock'
             token = str(job.token)
             protocol.write(item['root'] / 'lease.json', dict(token=token, expires=time.monotonic()+60))
             progress = protocol.read(item['attempt'] / 'progress.json')
@@ -82,13 +101,13 @@ class Scheduler:
                 value = progress.get('processing_fps', 0)
                 if isinstance(value, (float, int)) and math.isfinite(value) and value >= 0:
                     fields['processing_fps'] = value
-                if progress.get('phase') in ('starting', 'clock', 'processing', 'syncing'):
+                if not preparing and progress.get('phase') in ('starting', 'clock', 'processing', 'syncing'):
                     fields['phase'] = progress['phase']
                 if isinstance(progress.get('clock_note'), str):
                     fields['clock_note'] = progress['clock_note'][:300]
             jobs.update(job, heartbeat=timezone.now(), **fields)
             if process.poll() is None:
-                timeout = self.clock_timeout if fields.get('phase') == 'clock' else self.stall_timeout
+                timeout = self.clock_timeout if preparing or fields.get('phase') == 'clock' else self.stall_timeout
                 if time.monotonic() - item.get('last_activity', time.monotonic()) > timeout:
                     if item.get('stall_since') is None:
                         item['stall_since'] = time.monotonic()
@@ -100,11 +119,24 @@ class Scheduler:
                         process.kill()
                 continue
             result = protocol.read(item['attempt'] / 'result.json')
-            if result.get('token') != token or result.get('outcome') not in ('succeeded', 'review', 'failed', 'retry', 'interrupted'):
+            completed = 'clock_ready' if preparing else 'succeeded'
+            if result.get('token') != token or result.get('outcome') not in (completed, 'review', 'failed', 'retry', 'interrupted'):
                 result = dict(outcome='retry', error='Обработчик неожиданно завершился. Повторим с сохранённого состояния.')
             if item.get('stall_since') is not None:
                 result = dict(outcome='retry', error='Обработчик долго не сообщал о прогрессе. Повторим с сохранённого состояния.')
-            jobs.release(job, outcome=result['outcome'], error=result.get('error', ''), max_attempts=self.max_attempts)
+            if result['outcome'] == 'clock_ready':
+                try:
+                    digest = result['archive_sha256']
+                    if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+                        raise ValueError('Invalid archive digest')
+                    raw_day = result['archive_day']
+                    day = None if raw_day is None else date.fromisoformat(raw_day)
+                except (KeyError, TypeError, ValueError):
+                    result = dict(outcome='retry', error='Не удалось подтвердить сведения о записи.')
+                else:
+                    jobs.finish_clock(job, digest=digest, day=day)
+            if result['outcome'] != 'clock_ready':
+                jobs.release(job, outcome=result['outcome'], error=result.get('error', ''), max_attempts=self.max_attempts)
             del self.active[key]
             log.info('Finished archive job=%s outcome=%s', key, result['outcome'])
 
@@ -124,7 +156,7 @@ class Scheduler:
                         available_mb=available, cpu=self.cpu):
             if current_cpu and (free_cpu is None or free_cpu < self.threads * .75):
                 break
-            job = jobs.claim()
+            job = jobs.claim(parallel_days=True) if self.parallel_days else jobs.claim()
             if job is None:
                 break
             try:
