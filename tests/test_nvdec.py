@@ -35,7 +35,9 @@ class NvdecTests(unittest.TestCase):
     def test_seek_preserves_frame_number_and_variable_pts_without_downloading_skips(self):
         capture = NvdecCapture("recording.mp4")
         self.addCleanup(capture.release)
-        self.hwaccel.assert_called_once_with("cuda", allow_software_fallback=False, is_hw_owned=True)
+        self.hwaccel.assert_called_once_with(
+            "cuda", allow_software_fallback=False, is_hw_owned=True, options={"primary_ctx": "0"},
+        )
         self.assertTrue(capture.set(cv2.CAP_PROP_POS_FRAMES, 2))
         self.reformatter.reformat.assert_not_called()
         self.assertTrue(capture.read()[0])
