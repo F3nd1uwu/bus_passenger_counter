@@ -73,7 +73,7 @@ def person_crop(frame, bbox):
 
 
 class VestClassifier:
-    def __init__(self, model_path, device="cpu", cpu_threads=4):
+    def __init__(self, model_path, device="cpu", cpu_threads=4, *, onnx_backend=None):
         from ultralytics import YOLO
         if not Path(model_path).is_file():
             raise ValueError("VEST_MODEL_PATH must point to a trained classification model")
@@ -100,7 +100,7 @@ class VestClassifier:
                 with member.open("rb") as stream:
                     if hashlib.file_digest(stream, "sha256").hexdigest() != item["sha256"]:
                         raise ValueError("Garment ensemble model checksum mismatch")
-                classifier = VestClassifier(member, device, cpu_threads)
+                classifier = VestClassifier(member, device, cpu_threads, onnx_backend=onnx_backend)
                 if not classifier.garment_detector:
                     raise ValueError("Ensemble members must detect the garment itself")
                 members.append(classifier)
@@ -110,14 +110,9 @@ class VestClassifier:
             self.size = members[0].size
             return
         if Path(model_path).suffix.lower() == ".onnx":
-            import onnxruntime as ort
-            from core.onnx_runtime import cpu_options
-            providers = ["CPUExecutionProvider"]
-            if device != "cpu":
-                if "CUDAExecutionProvider" not in ort.get_available_providers():
-                    raise ValueError("Vest ONNX GPU inference requires CUDAExecutionProvider")
-                providers.insert(0, "CUDAExecutionProvider")
-            session = ort.InferenceSession(str(model_path), sess_options=cpu_options(cpu_threads), providers=providers)
+            from core.onnx_runtime import onnx_session
+            backend = onnx_backend or ("cpu" if device == "cpu" else "cuda")
+            session = onnx_session(model_path, cpu_threads, backend)
             metadata = session.get_modelmeta().custom_metadata_map
             if metadata.get("bpc_vest_format") in {"grayscale_letterbox_v1", "grayscale_garment_detection_v1"}:
                 self.garment_detector = metadata["bpc_vest_format"] == "grayscale_garment_detection_v1"
@@ -129,6 +124,8 @@ class VestClassifier:
                     raise ValueError("Invalid vest ONNX input shape")
                 self.session = session
                 return
+            if onnx_backend == "cuda":
+                raise ValueError("ONNX CUDA vest requires supported grayscale model metadata")
         self.model = YOLO(str(model_path), task="classify")
         names = self.model.names
         if self.model.task != "classify" or set(names.values()) != {"staff_vest", "passenger"}:

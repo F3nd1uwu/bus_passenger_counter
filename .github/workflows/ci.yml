@@ -65,6 +65,7 @@ jobs:
           docker compose -f docker-compose.yml -f docker-compose.web.yml config --quiet
           WEB_DOMAIN=panel.example.com docker compose -f docker-compose.yml -f docker-compose.web.yml -f docker-compose.https.yml config --quiet
           docker compose -f docker-compose.yml -f docker-compose.web.yml -f docker-compose.archive.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.web.yml -f docker-compose.archive.yml -f docker-compose.archive-gpu.yml config --quiet
 
   web:
     name: Web console / isolated demo databases

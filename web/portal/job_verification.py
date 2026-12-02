@@ -1,11 +1,15 @@
 """Queue and admission tests, without inference or production databases."""
-from datetime import timedelta
+from datetime import date, timedelta
+from io import StringIO
+import json
 import tempfile
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
 
 from django.test import TestCase, override_settings
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.utils import timezone
 
 from tools import archive_protocol as protocol
@@ -50,6 +54,63 @@ class QueueTests(TestCase):
         self.bus.bus_id = 'NEW_BUS'
         self.bus.save()
         self.assertEqual(jobs.claim().bus_id_snapshot, 'BUS_A')
+
+    def test_parallel_count_requires_distinct_confirmed_days(self):
+        active = jobs.enqueue(self.upload())
+        same_day = jobs.enqueue(self.upload())
+        other_day = jobs.enqueue(self.upload())
+        uncertain = jobs.enqueue(self.upload())
+        for job, day, digit in (
+                (active, date(2026, 11, 1), 'a'), (same_day, date(2026, 11, 1), 'b'),
+                (other_day, date(2026, 11, 2), 'c'), (uncertain, None, 'd')):
+            ProcessingJob.objects.filter(pk=job.pk).update(archive_day=day, archive_sha256=digit * 64)
+        first = jobs.claim(parallel_days=True)
+        second = jobs.claim(parallel_days=True)
+        self.assertEqual((first.pk, second.pk), (active.pk, other_day.pk))
+        self.assertIsNone(jobs.claim(parallel_days=True))
+        jobs.release(first, outcome='succeeded')
+        self.assertEqual(jobs.claim(parallel_days=True).pk, same_day.pk)
+
+    def test_preparation_is_parallel_and_duplicate_is_not_counted(self):
+        first = jobs.enqueue(self.upload())
+        second = jobs.enqueue(self.upload())
+        first = jobs.claim(parallel_days=True)
+        second = jobs.claim(parallel_days=True)
+        self.assertEqual((first.phase, second.phase), ('preparing_clock', 'preparing_clock'))
+        self.assertNotEqual(first.pk, second.pk)
+        jobs.finish_clock(first, digest='a' * 64, day=date(2026, 11, 1))
+        jobs.finish_clock(second, digest='a' * 64, day=date(2026, 11, 1))
+        second.refresh_from_db()
+        self.assertEqual(second.status, 'review')
+        counted = jobs.claim(parallel_days=True)
+        self.assertEqual((counted.pk, counted.attempts, counted.phase), (first.pk, 1, 'starting'))
+
+    def test_preparation_result_from_old_worker_is_ignored(self):
+        job = jobs.enqueue(self.upload())
+        old = jobs.claim(parallel_days=True)
+        jobs.recover_interrupted()
+        current = jobs.claim(parallel_days=True)
+        jobs.finish_clock(old, digest='a' * 64, day=None)
+        job.refresh_from_db()
+        self.assertEqual(job.token, current.token)
+        self.assertEqual(job.archive_sha256, '')
+
+    def test_batch_measurement_flags_an_extra_worker_start(self):
+        records = [self.upload() for _ in range(14)]
+        for record in records:
+            jobs.enqueue(record)
+        ready = timezone.now() - timedelta(hours=3)
+        VideoUpload.objects.filter(pk__in=[record.pk for record in records]).update(
+            duration_seconds=18000, updated_at=ready)
+        ProcessingJob.objects.update(status='succeeded', started_at=ready, finished_at=timezone.now(),
+                                     archive_sha256='a' * 64, archive_runs=2)
+        uploads = [str(record.pk) for record in records]
+        output = StringIO()
+        call_command('measure_archive_batch', *uploads, stdout=output)
+        self.assertTrue(json.loads(output.getvalue())['within_limit'])
+        ProcessingJob.objects.filter(upload=records[0]).update(archive_runs=3)
+        with self.assertRaises(CommandError):
+            call_command('measure_archive_batch', *uploads, stdout=StringIO())
 
     def test_stale_attempt_cannot_update_or_complete_new_attempt(self):
         jobs.enqueue(self.upload())
@@ -216,6 +277,25 @@ class QueueTests(TestCase):
             scheduler.collect()
             job.refresh_from_db()
             self.assertEqual(job.status, 'retry')
+
+    def test_collection_queues_count_after_clock_result(self):
+        from .scheduler import Scheduler
+        from unittest.mock import Mock
+        with tempfile.TemporaryDirectory() as folder, patch.dict(
+                'os.environ', {'ARCHIVE_STATE_DIR': folder, 'ARCHIVE_PARALLEL_CAMERA_DAYS': '1'}), patch(
+                'web.portal.scheduler.cpu_capacity', return_value=4):
+            scheduler = Scheduler()
+            jobs.enqueue(self.upload())
+            prep = jobs.claim(parallel_days=True)
+            root = Path(folder) / str(prep.pk)
+            attempt = root / str(prep.token)
+            protocol.write(attempt / 'result.json', dict(token=str(prep.token), outcome='clock_ready',
+                           archive_sha256='b' * 64, archive_day='2026-11-02'))
+            scheduler.active[prep.pk] = dict(job=prep, process=Mock(poll=lambda: 0), root=root, attempt=attempt)
+            scheduler.collect()
+            job = jobs.claim(parallel_days=True)
+            self.assertEqual((job.pk, job.phase, job.archive_runs), (prep.pk, 'starting', 2))
+            self.assertEqual(job.archive_day, date(2026, 11, 2))
 
     def test_stalled_worker_is_stopped_then_killed_and_retried(self):
         import time

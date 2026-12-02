@@ -24,6 +24,7 @@ services:
       ARCHIVE_CPU_BUDGET: ${ARCHIVE_CPU_BUDGET:-3}
       ARCHIVE_PROFILE: test2
       ARCHIVE_DETECTOR_BACKEND: ${ARCHIVE_DETECTOR_BACKEND:-onnx}
+      ARCHIVE_PARALLEL_CAMERA_DAYS: ${ARCHIVE_PARALLEL_CAMERA_DAYS:-0}
       ARCHIVE_CLOCK_LIBRARY: /app/data
     volumes:
       - ./models:/app/models:ro

@@ -1,0 +1,24 @@
+# Use after docker-compose.archive.yml.
+services:
+  archive_scheduler:
+    image: bus-passenger-counter-archive:cuda
+    build:
+      args:
+        INSTALL_CUDA: "1"
+        INSTALL_OPENVINO: "0"
+    environment:
+      ARCHIVE_INFERENCE_BACKEND: cuda
+      ARCHIVE_DETECTOR_BACKEND: onnx
+      ARCHIVE_VIDEO_DECODE_BACKEND: ${ARCHIVE_VIDEO_DECODE_BACKEND:-nvdec}
+      ARCHIVE_MAX_WORKERS: ${ARCHIVE_MAX_WORKERS:-4}
+      ARCHIVE_CPU_BUDGET: ${ARCHIVE_CPU_BUDGET:-6}
+      NVIDIA_DRIVER_CAPABILITIES: compute,utility,video
+    cpus: ${ARCHIVE_CPU_BUDGET:-6}
+    mem_limit: ${ARCHIVE_POOL_MEMORY:-24g}
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]

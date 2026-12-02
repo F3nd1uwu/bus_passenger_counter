@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
 import time
@@ -7,10 +8,40 @@ from unittest.mock import Mock, patch
 
 from config.settings import Settings
 from tools import archive_protocol as protocol
-from tools.archive_worker import ReviewRequired, deliver_completed, execute, freeze_recipe, prepare_clock
+from tools.archive_worker import ReviewRequired, confirmed_day, deliver_completed, execute, freeze_recipe, prepare_clock
 
 
 class ArchiveWorkerTests(unittest.TestCase):
+    def test_clock_stage_prepares_without_freezing_count_backend_or_opening_counter(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            attempt = root / 'attempt'
+            protocol.write(root / 'lease.json', dict(token='clock', expires=time.monotonic() + 60))
+            spec = dict(root=str(root), attempt_dir=str(attempt), token='clock', source='recording.mp4',
+                        bus='BUS', camera='CAM', threads=1, profile='test2', backend='onnx',
+                        inference_backend='cuda', video_decode_backend='nvdec', stage='clock')
+            clock = Mock(payload={'source_sha256': 'a' * 64})
+            with patch('tools.archive_worker.prepare_clock', return_value=clock) as prepare, \
+                 patch('tools.archive_worker.confirmed_day', return_value='2026-11-01'), \
+                 patch('tools.archive_worker.freeze_recipe') as freeze, patch('core.service.run') as run:
+                execute(spec)
+            self.assertEqual(prepare.call_args.args[0].ONNX_INFERENCE_BACKEND, 'cpu')
+            self.assertEqual(prepare.call_args.args[0].VIDEO_DECODE_BACKEND, 'nvdec')
+            freeze.assert_not_called()
+            run.assert_not_called()
+            self.assertEqual(protocol.read(attempt / 'result.json'), dict(
+                token='clock', outcome='clock_ready', error='', archive_sha256='a' * 64, archive_day='2026-11-01'))
+
+    def test_confirmed_day_requires_matching_camera_evidence_at_both_edges(self):
+        from core.camera_clock import ClockMap
+        start = datetime(2026, 11, 1, 12, tzinfo=timezone.utc).timestamp()
+        observations = [dict(frame=0, pts=0, timestamp=start), dict(frame=1, pts=1, timestamp=start + 1)]
+        clock = ClockMap(dict(format='camera_clock_map_v1', end_frame=2,
+                              segments=[dict(frame=0, pts=0, offset=start)], observations=observations))
+        self.assertEqual(confirmed_day(clock, 'Europe/Saratov'), '2026-11-01')
+        observations[-1]['timestamp'] = None
+        self.assertIsNone(confirmed_day(clock, 'Europe/Saratov'))
+
     def test_unstarted_old_review_map_is_backed_up_and_rebuilt(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -64,6 +95,8 @@ class ArchiveWorkerTests(unittest.TestCase):
             freeze_recipe(replace(cfg, CPU_THREADS=2, DETECTOR_CPU_THREADS=2), path)
             with self.assertRaises(ReviewRequired):
                 freeze_recipe(replace(cfg, CONFIDENCE=.33), path)
+            with self.assertRaises(ReviewRequired):
+                freeze_recipe(replace(cfg, VIDEO_DECODE_BACKEND='nvdec'), path)
             asset.write_bytes(b'changed')
             with self.assertRaises(ReviewRequired):
                 freeze_recipe(cfg, path)

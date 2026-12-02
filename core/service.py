@@ -61,6 +61,10 @@ def configuration_key(cfg):
             del values[key]
     if cfg.CPU_DETECTOR_BACKEND == 'onnx':
         values.pop('CPU_DETECTOR_BACKEND', None)
+    if values.get('ONNX_INFERENCE_BACKEND') == 'cpu':
+        values.pop('ONNX_INFERENCE_BACKEND')
+    if cfg.VIDEO_DECODE_BACKEND == "opencv":
+        values.pop("VIDEO_DECODE_BACKEND", None)
     if cfg.TRACKING_MODE == "iou":
         values.pop("TRACKING_MODE", None)
         values.pop("TRACKER_IDENTITY_MIN_SIMILARITY", None)

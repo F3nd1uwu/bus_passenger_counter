@@ -33,11 +33,13 @@ class PersonDetector:
         if not detection_only:
             if not cfg.REID_MODEL_PATH:
                 raise ValueError("Counting requires REID_MODEL_PATH; run python -m tools.prepare_reid")
-            self.reid = ReIDEncoder(cfg.path(cfg.REID_MODEL_PATH), cfg.DEVICE, cfg.CPU_THREADS)
+            self.reid = ReIDEncoder(cfg.path(cfg.REID_MODEL_PATH), cfg.DEVICE, cfg.CPU_THREADS,
+                                    onnx_backend=cfg.ONNX_INFERENCE_BACKEND)
             if cfg.STAFF_MODE == "model":
                 if not cfg.VEST_MODEL_PATH:
                     raise ValueError("STAFF_MODE=model requires VEST_MODEL_PATH")
-                self.vest = VestClassifier(cfg.path(cfg.VEST_MODEL_PATH), cfg.DEVICE, cfg.CPU_THREADS)
+                self.vest = VestClassifier(cfg.path(cfg.VEST_MODEL_PATH), cfg.DEVICE, cfg.CPU_THREADS,
+                                           onnx_backend="cuda" if cfg.ONNX_INFERENCE_BACKEND == "cuda" else None)
         self.ages = {}
         self.features = {}
         self.child_observer = None
@@ -47,7 +49,7 @@ class PersonDetector:
             self.child_observer = ChildObserver(ChildClassifier(cfg.path(cfg.CHILD_MODEL_PATH)))
         self._configured_backend = None
         if cfg.DEVICE == "cpu" and path.suffix.lower() == ".onnx":
-            self.model.add_callback("on_predict_start", self._configure_onnx_cpu)
+            self.model.add_callback("on_predict_start", self._configure_onnx)
         self.appearance_tracker = None
         if cfg.TRACKING_MODE == "appearance":
             from ultralytics.utils import YAML
@@ -60,23 +62,21 @@ class PersonDetector:
                                                         cfg.TRACKER_DRIFT_THRESHOLD)
             self.appearance_tracker.set_detection_threshold(cfg.CONFIDENCE)
 
-    def _configure_onnx_cpu(self, predictor):
+    def _configure_onnx(self, predictor):
         backend = predictor.model.backend
         if backend is self._configured_backend:
             return
         if getattr(backend, "use_io_binding", False):
-            raise RuntimeError("CPU ONNX profile unexpectedly enabled GPU IO bindings")
-        import onnxruntime as ort
-        from core.onnx_runtime import cpu_options
+            raise RuntimeError("ONNX session adapter expects host arrays")
         threads = self.cfg.DETECTOR_CPU_THREADS or self.cfg.CPU_THREADS
         if self.cfg.CPU_DETECTOR_BACKEND == 'openvino':
             from core.openvino_session import OpenVINOSession
             backend.session = OpenVINOSession(self.cfg.path(self.cfg.MODEL_PATH), threads)
             log.info('Person detector: OpenVINO FP32, %s threads; ReID and vest remain ONNX CPU', threads)
         else:
-            backend.session = ort.InferenceSession(str(self.cfg.path(self.cfg.MODEL_PATH)),
-                                                  sess_options=cpu_options(threads),
-                                                  providers=["CPUExecutionProvider"])
+            from core.onnx_runtime import onnx_session
+            backend.session = onnx_session(self.cfg.path(self.cfg.MODEL_PATH), threads,
+                                           self.cfg.ONNX_INFERENCE_BACKEND)
         self._configured_backend = backend
 
     def reset(self):

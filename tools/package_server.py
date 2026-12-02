@@ -19,7 +19,9 @@ FILES = {
     'Dockerfile.web', 'Dockerfile.web.dockerignore', 'docker-compose.web.yml',
     'docker-compose.https.yml', 'deploy/Caddyfile',
     'Dockerfile.worker', 'Dockerfile.worker.dockerignore', 'docker-compose.archive.yml',
+    'docker-compose.archive-gpu.yml',
     'tools/archive_protocol.py', 'tools/archive_resources.py', 'tools/archive_worker.py',
+    'tools/check_archive_cuda.py',
     'manage_web.py', 'requirements-web.txt', 'web.env.example',
     'tools/setup_web_env.py', 'tools/setup_web_database.py',
     'tools/start_portal.py',
@@ -34,6 +36,7 @@ TEMPLATES = {
     'tools/vendor/OSNET_LICENSE.txt': 'third_party/OSNET_LICENSE.txt',
     'docs/WEB.md': 'WEB.md',
     'docs/ARCHIVE_QUEUE.md': 'ARCHIVE_QUEUE.md',
+    'docs/ARCHIVE_GPU.md': 'ARCHIVE_GPU.md',
     'docs/CUSTOMER_DEMO.md': 'CUSTOMER_DEMO.md',
     'docs/SERVER_UPDATE.md': 'UPDATE.md',
 }

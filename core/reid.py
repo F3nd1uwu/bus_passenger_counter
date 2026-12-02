@@ -24,19 +24,17 @@ def normalise_embedding(value):
 
 
 class ReIDEncoder:
-    def __init__(self, model_path, device="cpu", threads=4):
+    def __init__(self, model_path, device="cpu", threads=4, *, onnx_backend="cpu"):
         if not Path(model_path).is_file():
             raise ValueError("REID_MODEL_PATH must point to a trained TorchScript or ONNX ReID encoder")
         self.mean = np.array([0.485, 0.456, 0.406], dtype=np.float32)
         self.std = np.array([0.229, 0.224, 0.225], dtype=np.float32)
         self.session = None
         if Path(model_path).suffix.lower() == ".onnx":
-            import onnxruntime as ort
-            from core.onnx_runtime import cpu_options
+            from core.onnx_runtime import onnx_session
             if device != "cpu":
                 raise ValueError("This ReID ONNX profile runs on CPU; use TorchScript weights for CUDA")
-            self.session = ort.InferenceSession(str(model_path), sess_options=cpu_options(threads),
-                                                providers=["CPUExecutionProvider"])
+            self.session = onnx_session(model_path, threads, onnx_backend)
             self.input_name = self.session.get_inputs()[0].name
             sample = self.session.run(None, {self.input_name: np.zeros((1, 3, 256, 128), np.float32)})[0]
         else:

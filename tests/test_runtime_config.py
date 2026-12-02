@@ -21,6 +21,7 @@ class RuntimeConfigurationTests(unittest.TestCase):
         previous = asdict(cfg)
         previous.pop('CPU_DETECTOR_BACKEND')
         previous.pop('DETECTOR_CPU_THREADS')
+        previous.pop('ONNX_INFERENCE_BACKEND')
         current = configuration_key(cfg)
         with patch('core.service.asdict', return_value=previous):
             self.assertEqual(configuration_key(cfg), current)
@@ -30,6 +31,8 @@ class RuntimeConfigurationTests(unittest.TestCase):
                        MODEL_PATH='models/candidates/person_test2_v2.onnx')
         self.assertEqual(configuration_key(cfg), configuration_key(replace(cfg, DETECTOR_CPU_THREADS=2)))
         self.assertNotEqual(configuration_key(cfg), configuration_key(replace(cfg, CPU_DETECTOR_BACKEND='openvino')))
+        self.assertNotEqual(configuration_key(cfg), configuration_key(replace(cfg, ONNX_INFERENCE_BACKEND='cuda')))
+        self.assertNotEqual(configuration_key(cfg), configuration_key(replace(cfg, VIDEO_DECODE_BACKEND='nvdec')))
 
     def test_camera_file_rename_and_review_note_do_not_reset_hourly_memory(self):
         import json
