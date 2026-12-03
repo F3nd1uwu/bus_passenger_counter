@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "04e8adeab2814cab9610b4839a17a3d7df589c3d",
+  "source_commit": "6f9c66be2eaa34d35afb60ab7d2158569d841c6d",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
@@ -32,16 +32,16 @@
       "bytes": 201
     },
     "ARCHIVE_GPU.md": {
-      "sha256": "c03343b32e2f525fa3c72750f756a8fc613b0062e7fc5d90611c7d67abcc6ace",
-      "bytes": 6482
+      "sha256": "351ede8778c1ea5fa7ff24dc8d993ab4394c50f737b2d47824b5870ff25f4cfb",
+      "bytes": 5331
     },
     "ARCHIVE_QUEUE.md": {
-      "sha256": "ef0087223b3b523073c5ef24674cd8bb5681e52a34002146e04749ca5cd475d1",
-      "bytes": 24051
+      "sha256": "964b0ec3f35a34143513a849a72918bb3e6b65b845c450fa9790aafc8ec65c3d",
+      "bytes": 24419
     },
     "CUSTOMER_DEMO.md": {
-      "sha256": "363af3a3d6a37995e6a9f309751d38a19d4997051eaa133eeaea0eba9cf8e8bc",
-      "bytes": 11124
+      "sha256": "84280844bf64a42d188af4b19e5c4d64ad7a0ed2200c8a3ba05d2e747712e6af",
+      "bytes": 11366
     },
     "Dockerfile": {
       "sha256": "2493e4f9a0a8e78ba135deb57b91983be208ffdced3776ff82190eae0fce7b9b",
@@ -64,20 +64,24 @@
       "bytes": 391
     },
     "README.md": {
-      "sha256": "f0e1e9c31afe8511f8fe241e90cd3f0780eaa48a1d2cf3cd59204a7392a25940",
-      "bytes": 15769
+      "sha256": "28598cfabb02d6c67bd8afeca26a16b24ed59112f870ef79ae6775585d4a7f81",
+      "bytes": 15852
+    },
+    "SERVER_GPU_SETUP.md": {
+      "sha256": "7862fe01ba5706d2c20cdad4609981513506e08f23504a5b63e64082a78cc89e",
+      "bytes": 10093
     },
     "THIRD_PARTY_NOTICES.md": {
       "sha256": "4c049c0c1e61181958f2923e5a3fe7b4a4e8e70384f81a30c78dd881c896fa50",
       "bytes": 2399
     },
     "UPDATE.md": {
-      "sha256": "9763f7dc3f6aef566aa5277c02b8c21f3ec986bf6fecbf85644accb9e3c6dddb",
-      "bytes": 12208
+      "sha256": "ca117bf19c88df09145ba14c7a4fc265d6647c671dac6ec3b3bdca8d66517bf7",
+      "bytes": 12548
     },
     "WEB.md": {
-      "sha256": "fb60a875e8908b6d64343e7a7091368faf1815212db8e4cbf3aaa81dd9534478",
-      "bytes": 30134
+      "sha256": "dfb031950be39fd0ccf3f638075bdeae5ae1e7e862d2e00a6fee2e51c458b9db",
+      "bytes": 30430
     },
     "botsort_reid.yaml": {
       "sha256": "b9feabb2b69700f4995ff8ac39db935d4db7f295850301d43232d939cb545e43",
