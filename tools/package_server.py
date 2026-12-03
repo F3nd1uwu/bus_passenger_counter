@@ -37,6 +37,7 @@ TEMPLATES = {
     'docs/WEB.md': 'WEB.md',
     'docs/ARCHIVE_QUEUE.md': 'ARCHIVE_QUEUE.md',
     'docs/ARCHIVE_GPU.md': 'ARCHIVE_GPU.md',
+    'docs/SERVER_GPU_SETUP.md': 'SERVER_GPU_SETUP.md',
     'docs/CUSTOMER_DEMO.md': 'CUSTOMER_DEMO.md',
     'docs/SERVER_UPDATE.md': 'UPDATE.md',
 }

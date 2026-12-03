@@ -30,6 +30,9 @@ git clone --single-branch --branch diploma https://github.com/F3nd1uwu/bus_passe
 
 ## Воспроизводимая подготовка серверной версии
 
+Серверная поставка включает `SERVER_GPU_SETUP.md` с запуском HTTPS и GPU-очереди.
+Исходник руководства расположен в [документации полной ветки](SERVER_GPU_SETUP.md).
+
 Из чистого зафиксированного коммита полной версии:
 
 ```bash

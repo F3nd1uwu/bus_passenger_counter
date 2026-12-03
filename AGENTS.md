@@ -2,8 +2,8 @@
 
 ## Project Structure & Module Organization
 
-- `main.py` runs the counter. `core/` handles detection, tracking, counting, and camera clocks. `config/` holds profiles. `database/` handles SQLite checkpoints and PostgreSQL delivery.
-- `web/` contains the Django portal and archive scheduler. `tests/` holds tests, `tools/` holds utilities, and `models/` holds inference assets. See `docs/` and `reports/` for runbooks and results.
+- `main.py` runs the counter. `core/` handles detection, tracking, counting, and clocks. Profiles live in `config/`. `database/` handles checkpoints and PostgreSQL delivery.
+- `web/` contains the Django portal and scheduler. Find tests in `tests/`, utilities in `tools/`, inference assets in `models/`, runbooks in `docs/`, and results in `reports/`.
 
 ## Build, Test, and Development Commands
 
@@ -11,13 +11,14 @@ In a Python 3.12 venv, follow the [CPU PyTorch setup](README.md#быстрый-�
 
 - `python test_local.py --source data/test2.mp4 --profile test2 --show` previews a recording without writing to the database.
 - `python -m tools.run_web_demo` starts the portal on loopback with synthetic data.
-- Run `python -m tools.setup_env`, configure the recording and clock map, validate with `docker compose config --quiet`, then run `docker compose up --build -d`.
+- Run `python -m tools.setup_env`, configure the recording and clock map, then run `docker compose config --quiet` and `docker compose up --build -d`.
 
 ## GPU Server & Performance
 
-- HTTPS portal `bus-counter.ru` runs on Ubuntu 24.04 with RTX A2000 (6 GB VRAM), Core i3-14100, 32 GB RAM, and 2 × 1 TB NVMe in RAID 1. Follow the [GPU runbook](docs/ARCHIVE_GPU.md).
-- Verified baseline uses one worker, one CPU thread per worker, and a CPU budget of four. For a trial, wait for `active=0`, set `ARCHIVE_MAX_WORKERS=4`, and recreate only `archive_scheduler`. Check `capacity` and `active` in `/app/webstate/dispatcher.json` and VRAM with `nvidia-smi`.
-- Queue 14 fresh five-hour recordings before starting the scheduler. Run `python manage_web.py measure_archive_batch` with 14 upload UUIDs. Verify PostgreSQL delivery and CSV exports. Target three hours from batch readiness to final delivery, with a four-hour limit.
+- HTTPS portal `bus-counter.ru` runs on Ubuntu 24.04 with RTX A2000 (6 GiB VRAM), Core i3-14100, 32 GB RAM, and 2 × 1 TB NVMe in RAID 1. Follow the [server setup guide](docs/SERVER_GPU_SETUP.md).
+- The GPU profile uses NVDEC, ONNX Runtime CUDA inference, four workers, one compute thread per worker, a shared CPU quota of six, and 24 GiB RAM.
+- Check `/app/webstate/dispatcher.json` for `capacity=4` and wait for `active=0` before recreating `archive_scheduler`. When applying CDI, put its override last in `COMPOSE_FILE`. After recreation, run `docker compose exec archive_scheduler python -m tools.check_archive_cuda --video /app/uploads/UUID.mp4` with an uploaded recording.
+- Queue 14 fresh five-hour recordings. Run `python manage_web.py measure_archive_batch` with their upload UUIDs. Target three hours from batch readiness to PostgreSQL delivery, with a four-hour limit. Compare exported entry and exit events on identical recordings when testing optimizations.
 
 ## Coding Style & Naming Conventions
 
