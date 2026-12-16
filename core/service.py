@@ -151,7 +151,7 @@ def synchronize(store, db):
 
 
 def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
-        max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None):
+        max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None, onnx_cache_root=None):
     cfg.validate()
     if detection_only and not preview:
         raise ValueError("Detection-only mode is available only in the preview module")
@@ -177,11 +177,19 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         if onnx_audit_dir is None or detection_only:
             raise ValueError("TensorRT ReID counting requires an ONNX audit directory")
         audit_dir = Path(onnx_audit_dir)
+        reid_cache = os.getenv("REID_TENSORRT_CACHE_DIR")
+        if not reid_cache and onnx_cache_root is not None:
+            reid_cache = str(Path(onnx_cache_root) / "reid")
+            Path(reid_cache).mkdir(parents=True, exist_ok=True)
         options["reid_options"] = dict(onnx_backend="tensorrt_fp16", profile_prefix=audit_dir / "reid-ort",
-                                       trt_cache=os.getenv("REID_TENSORRT_CACHE_DIR"))
+                                       trt_cache=reid_cache)
         audit_yolo = bool(cfg.YOLO_TENSORRT_FP16)
         if audit_yolo:
             options["onnx_profile_prefix"] = audit_dir / "yolo-ort"
+            if not os.getenv("YOLO_TENSORRT_CACHE_DIR") and onnx_cache_root is not None:
+                yolo_cache = Path(onnx_cache_root) / "yolo"
+                yolo_cache.mkdir(parents=True, exist_ok=True)
+                options["yolo_cache"] = yolo_cache
     detector = PersonDetector(cfg, detection_only=detection_only, **options)
     if cfg.REID_TENSORRT_FP16:
         write_json_atomic(audit_dir / "reid-audit.json", detector.reid.onnx_audit)

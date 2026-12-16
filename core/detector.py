@@ -13,13 +13,14 @@ log = logging.getLogger(__name__)
 
 
 class PersonDetector:
-    def __init__(self, cfg, detection_only=False, *, onnx_profile_prefix=None, reid_options=None):
+    def __init__(self, cfg, detection_only=False, *, onnx_profile_prefix=None, reid_options=None, yolo_cache=None):
         # ONNX already owns a bounded thread pool; avoid a second OpenCV pool
         # for the small crop/resize operations in each worker.
         import cv2
         cv2.setNumThreads(1)
         self.cfg = cfg
         self.onnx_profile_prefix = onnx_profile_prefix
+        self.yolo_cache = yolo_cache
         path = cfg.path(cfg.MODEL_PATH)
         if not path.is_file():
             raise ValueError("MODEL_PATH must point to a local full-person detection model")
@@ -79,8 +80,11 @@ class PersonDetector:
         else:
             from core.onnx_runtime import onnx_session
             inference = "tensorrt_fp16" if self.cfg.YOLO_TENSORRT_FP16 else self.cfg.ONNX_INFERENCE_BACKEND
+            options = {}
+            if self.yolo_cache and self.cfg.YOLO_TENSORRT_FP16:
+                options["tensorrt_options"] = dict(trt_engine_cache_enable="True", trt_engine_cache_path=str(self.yolo_cache))
             backend.session = onnx_session(self.cfg.path(self.cfg.MODEL_PATH), threads,
-                                           inference, profile_prefix=self.onnx_profile_prefix)
+                                           inference, profile_prefix=self.onnx_profile_prefix, **options)
         self._configured_backend = backend
 
     def finish_onnx_profile(self):

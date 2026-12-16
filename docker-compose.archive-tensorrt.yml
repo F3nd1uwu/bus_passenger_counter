@@ -1,0 +1,11 @@
+# Use after the GPU layer and before the host CDI override.
+services:
+  archive_scheduler:
+    image: bus-passenger-counter-archive:tensorrt
+    build:
+      args:
+        INSTALL_TENSORRT: "1"
+    environment:
+      YOLO_TENSORRT_FP16: "1"
+      REID_TENSORRT_FP16: "1"
+      ARCHIVE_STALL_TIMEOUT_SEC: ${ARCHIVE_TENSORRT_STALL_TIMEOUT_SEC:-1200}

@@ -221,7 +221,7 @@ def execute(spec):
             if values.get('totals_complete') is False:
                 raise ReviewRequired('Старое состояние не содержит полного итога записи через полночь. Нужна проверка администратора.')
             publish(phase='processing', **values)
-        options = {"onnx_audit_dir": attempt} if cfg.REID_TENSORRT_FP16 else {}
+        options = {"onnx_audit_dir": attempt, "onnx_cache_root": root / "tensorrt"} if cfg.REID_TENSORRT_FP16 else {}
         started = time.monotonic()
         try:
             run(cfg, on_progress=report, **options)

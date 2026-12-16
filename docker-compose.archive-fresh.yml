@@ -1,0 +1,12 @@
+# Optional clean database and archive queue for a new web run.
+services:
+  archive_scheduler:
+    environment:
+      ARCHIVE_CLOCK_LIBRARY: /app/state/clock-library
+volumes:
+  pgdata:
+    name: ${ARCHIVE_RESET_ID:?Set ARCHIVE_RESET_ID}-pgdata
+  web_state:
+    name: ${ARCHIVE_RESET_ID:?Set ARCHIVE_RESET_ID}-web-state
+  archive_state:
+    name: ${ARCHIVE_RESET_ID:?Set ARCHIVE_RESET_ID}-archive-state

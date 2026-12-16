@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "ad15d2193bea1f3024931fe1bf545e9b64c04dc6",
+  "source_commit": "451eb92f84be28046a990651c68ac8114c58f00c",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
@@ -56,8 +56,8 @@
       "bytes": 321
     },
     "Dockerfile.worker": {
-      "sha256": "965ef42297b60c60b4fa4f328614174dd47d31fa9dcf5b16d752d3f290de2c76",
-      "bytes": 1183
+      "sha256": "122ab8f70294bacc4172b2a2b37642818a9ca19e37daae56aafde42b83c8b7f7",
+      "bytes": 1732
     },
     "Dockerfile.worker.dockerignore": {
       "sha256": "fabc1e93da8f252deb352d522ae64fb29b0a9f522432959ef55aacdb9ff0abdc",
@@ -68,8 +68,8 @@
       "bytes": 15852
     },
     "SERVER_GPU_SETUP.md": {
-      "sha256": "7862fe01ba5706d2c20cdad4609981513506e08f23504a5b63e64082a78cc89e",
-      "bytes": 10093
+      "sha256": "6bd6565e6f0a70adafa944bc82ceb4dd5c7347a5f33cc1c4e64b8c678a1127a1",
+      "bytes": 13598
     },
     "THIRD_PARTY_NOTICES.md": {
       "sha256": "4c049c0c1e61181958f2923e5a3fe7b4a4e8e70384f81a30c78dd881c896fa50",
@@ -128,8 +128,8 @@
       "bytes": 22087
     },
     "core/detector.py": {
-      "sha256": "caedcdcebe2adf305026ec2356a137412da9f58952f2a2023473217ad994d9d2",
-      "bytes": 11199
+      "sha256": "923b6031125f5eca55558655d0750351c44e94f7d358deff9245788049ab53e8",
+      "bytes": 11480
     },
     "core/door_sensor.py": {
       "sha256": "4ebe17bfe708aad12bf75facdca79c859888d5243cd28c114dc85a8099f2bcc8",
@@ -160,8 +160,8 @@
       "bytes": 9551
     },
     "core/service.py": {
-      "sha256": "e8401f17ce38a77e6e7450b7abb1f64401589d4d6740e47f1e1b9728d19b936a",
-      "bytes": 23905
+      "sha256": "e162cc64bbce3fa7b93a01709df77931aaa036c39db370ec70886ea561c5160a",
+      "bytes": 24405
     },
     "core/staff_manager.py": {
       "sha256": "ea78b3651a3313351794069880a14311332e0f9ff5640b601f3b3f2284426fa3",
@@ -207,9 +207,17 @@
       "sha256": "38f577fb5d5bbee2fbe8853768cf3954398ba23732b841a27376a693fa53117a",
       "bytes": 76
     },
+    "docker-compose.archive-fresh.yml": {
+      "sha256": "47bc439cf679a344fbbbc986c9b25a5bc98135d986cd8659154baedda3dbb549",
+      "bytes": 401
+    },
     "docker-compose.archive-gpu.yml": {
       "sha256": "3d53f1e795a6aa29d7b6cf35801eb306efdff7cde6d95e810c16c03f416ff121",
       "bytes": 757
+    },
+    "docker-compose.archive-tensorrt.yml": {
+      "sha256": "971ba71b3cab4b78fffc42264f9d45047ed2d5d23eaa93ec7963fbbdabdb6180",
+      "bytes": 348
     },
     "docker-compose.archive.yml": {
       "sha256": "b42faa1228c72f9f77a9533bdbec49f02f20b0b6182f54f6cecbeefb2eaec844",
@@ -308,8 +316,8 @@
       "bytes": 3775
     },
     "tools/archive_worker.py": {
-      "sha256": "e5cbd467dbff161b41c37501f0b114e6a9eb1817073ba3387d4808d2646eeb3b",
-      "bytes": 13272
+      "sha256": "25adef8635e41f7e58bdfb145b84dae173af2193bb357f0ea8036334094760dd",
+      "bytes": 13310
     },
     "tools/build_clock_map.py": {
       "sha256": "4b38f6c368201624a1be991fde5bddfbf0b42c2d83a4d04e135bc39e6652e8e3",
@@ -318,6 +326,10 @@
     "tools/check_archive_cuda.py": {
       "sha256": "5a1cb476694877cb782fdc624d776950444746c79bc38e09e0598f997faf3fd1",
       "bytes": 3361
+    },
+    "tools/prepare_archive_web_release.py": {
+      "sha256": "a964dfba67eff5d77e9a843e33ad17d246140c2637fb1bffc119c588d4cc4a06",
+      "bytes": 3542
     },
     "tools/review_clock_map.py": {
       "sha256": "4f09c8907e946463a6b87a1ffbc0b40e2f203539a8b25919ec0a0663eab8965a",
