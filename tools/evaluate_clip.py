@@ -1,10 +1,11 @@
 """Reproducible, database-free diagnosis of a source frame interval."""
 import argparse
 import hashlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
 import json
+import os
 from pathlib import Path
 import time
 
@@ -19,10 +20,37 @@ from core.video_source import VideoSource, source_kind, parse_start
 from core.visualization import draw_preview, PreviewWriter
 
 
-def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashes=False):
+def verify_yolo_prediction(detector, results, fp16):
+    from core.onnx_runtime import CUDA_PROVIDER, TENSORRT_PROVIDER
+    from tools.check_archive_cuda import HEAVY_OPS
+
+    nodes = detector.finish_onnx_profile()
+    provider = TENSORRT_PROVIDER if fp16 else CUDA_PROVIDER
+    ops = [node.get("op_name", "") for node in nodes if node.get("provider") == provider]
+    compute = sum(op.startswith("TRTKernel_") for op in ops) if fp16 else sum(op in HEAVY_OPS for op in ops)
+    if not compute:
+        raise RuntimeError(f"No YOLO compute kernels executed on {provider}")
+    if len(results) != 1 or results[0].boxes is None:
+        raise RuntimeError("YOLO did not return one detection result")
+    boxes = results[0].boxes.data.cpu().numpy()
+    if boxes.ndim != 2 or boxes.shape[1] not in (6, 7) or not np.isfinite(boxes).all():
+        raise RuntimeError("YOLO returned invalid boxes")
+    return {"provider": provider, "fp16_enabled": bool(fp16),
+            "profile_nodes": dict(Counter(node["provider"] for node in nodes if "provider" in node)),
+            "verified_compute_nodes": compute, "first_boxes": len(boxes)}
+
+
+def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashes=False,
+             verify_yolo=False, profile_reid=False, reid_provider=None, compare_reid=False):
     cfg.validate()
     if source_kind(cfg.VIDEO_SOURCE, cfg.SOURCE_KIND) != "file" or start < 0 or end < start:
         raise ValueError("Evaluation requires a file and 0 <= start <= end")
+    if verify_yolo and cfg.ONNX_INFERENCE_BACKEND != "cuda":
+        raise ValueError("--verify-yolo requires ONNX_INFERENCE_BACKEND=cuda")
+    if reid_provider is not None and cfg.ONNX_INFERENCE_BACKEND != "cuda":
+        raise ValueError("--reid-provider requires ONNX_INFERENCE_BACKEND=cuda")
+    if compare_reid and reid_provider != "tensorrt_fp16":
+        raise ValueError("--compare-reid requires --reid-provider tensorrt_fp16")
     output = Path(output).resolve()
     if output.suffix.lower() != ".json":
         raise ValueError("Evaluation output must be a .json report")
@@ -34,7 +62,14 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
     if any(p.exists() for p in artifacts):
         raise ValueError("Evaluation output already exists; choose a new report name")
     output.parent.mkdir(parents=True, exist_ok=True)
-    detector = PersonDetector(cfg)
+    options = {}
+    if verify_yolo:
+        options["onnx_profile_prefix"] = output.with_suffix(".ort")
+    if reid_provider is not None:
+        options["reid_options"] = dict(onnx_backend=reid_provider, profile_prefix=output.with_suffix(".reid-ort"),
+                                       trt_cache=os.getenv("REID_TENSORRT_CACHE_DIR"), compare_cuda=compare_reid)
+    detector = PersonDetector(cfg, **options)
+    reid_profile = detector.reid.enable_onnx_profile() if profile_reid else None
     engine = PassengerCounterEngine(cfg)
     reader = VideoSource(cfg, parse_start(cfg.VIDEO_START) if cfg.VIDEO_START else
                          datetime(2026, 11, 1, tzinfo=timezone.utc), resume_frame=start)
@@ -44,11 +79,16 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
     original_track = getattr(detector.model, inference_method)
     feature_method = "encode_many" if detector.appearance_tracker is not None else "encode"
     original_encode = getattr(detector.reid, feature_method)
+    yolo_audit = None
 
     def timed_track(*args, **kwargs):
+        nonlocal yolo_audit
         tick = time.perf_counter()
         value = original_track(*args, **kwargs)
         current["yolo"] = time.perf_counter() - tick
+        if verify_yolo and yolo_audit is None:
+            yolo_audit = verify_yolo_prediction(detector, value, cfg.YOLO_TENSORRT_FP16)
+            yolo_audit["first_prediction_ms"] = current["yolo"] * 1000
         return value
 
     def timed_encode(*args, **kwargs):
@@ -66,6 +106,7 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
     last_frame = None
     pending_frames = {}
     tracker_epoch = 0
+    after_first_frame = None
     wall = time.perf_counter()
     try:
         while reader.index <= end:
@@ -73,7 +114,7 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
             tick = time.perf_counter()
             packet = reader.read()
             read_seconds = time.perf_counter() - tick
-            if packet is None:
+            if packet is None or packet.index > end:
                 break
             reset_events = []
             if packet.time_discontinuity:
@@ -153,6 +194,8 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
                             "in": engine.total_in, "out": engine.total_out,
                             "fps": processed / max(1e-9, time.perf_counter() - wall)}
                 print(json.dumps(progress), flush=True)
+            if verify_yolo and processed == 1:
+                after_first_frame = time.perf_counter()
     finally:
         reader.close()
         if writer:
@@ -164,7 +207,8 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
         all_events.append(record)
         if trace:
             trace[-1]["events"].append(record)
-    elapsed = time.perf_counter() - wall
+    finished = time.perf_counter()
+    elapsed = finished - wall
     report = {"model": cfg.MODEL_PATH, "image_size": cfg.IMAGE_SIZE, "anchor_y": cfg.ANCHOR_Y,
               "reid": cfg.REID_MODEL_PATH, "tracking_mode": cfg.TRACKING_MODE, "tracker": cfg.TRACKER_PATH,
               "confidence": cfg.CONFIDENCE, "cpu_threads": cfg.CPU_THREADS, "pose_anchor": cfg.POSE_ANCHOR,
@@ -183,6 +227,21 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
               "suppressed": engine.total_suppressed, "identities": len(engine.identities),
               "mean_ms": {name: value * 1000 / max(1, processed) for name, value in stages.items()},
               "tracks": tracks, "events": all_events}
+    if reid_profile is not None:
+        report["reid_profile"] = reid_profile
+    if reid_provider is not None:
+        report["reid_audit"] = detector.reid.onnx_audit
+    if compare_reid:
+        report["reid_cosine"] = detector.reid.cosine_summary()
+        if not report["reid_cosine"]["count"]:
+            raise RuntimeError("No valid ReID crops in the cosine comparison interval")
+    if verify_yolo:
+        if yolo_audit is None:
+            raise RuntimeError("No video frames available for YOLO verification")
+        yolo_audit["steady_fps"] = (processed - 1) / max(1e-9, finished - after_first_frame)
+        if processed > 1:
+            yolo_audit["steady_mean_ms_yolo"] = (1000 * stages["yolo"] - yolo_audit["first_prediction_ms"]) / (processed - 1)
+        report["yolo_audit"] = yolo_audit
     if not compact:
         report["trace"] = trace
     output.write_text(json.dumps(report, indent=2), encoding="utf-8")
@@ -223,6 +282,11 @@ if __name__ == "__main__":
     parser.add_argument("--frame-stride", type=int)
     parser.add_argument("--compact", action="store_true", help="Save events and totals without per-frame trace/features")
     parser.add_argument("--frame-hashes", action="store_true", help="Record decoded image hashes for temporal annotation verification")
+    parser.add_argument("--verify-yolo", action="store_true", help="Profile and verify the first GPU YOLO prediction")
+    parser.add_argument("--profile-reid", action="store_true", help="Collect aggregate timings for ONNX ReID")
+    parser.add_argument("--reid-provider", choices=["cuda", "tensorrt_fp16"],
+                        help="Select and verify the experimental OSNet provider")
+    parser.add_argument("--compare-reid", action="store_true", help="Compare up to 256 identical prepared crops with CUDA")
     parser.add_argument("--video", action="store_true")
     args = parser.parse_args()
     if args.start < 0 or args.end < args.start:
@@ -242,4 +306,5 @@ if __name__ == "__main__":
         if value is not None:
             overrides[field] = value
     evaluate(replace(apply_profile(Settings.from_env(), args.profile), **overrides), args.start, args.end, args.output,
-             video=args.video, compact=args.compact, frame_hashes=args.frame_hashes)
+             video=args.video, compact=args.compact, frame_hashes=args.frame_hashes, verify_yolo=args.verify_yolo,
+             profile_reid=args.profile_reid, reid_provider=args.reid_provider, compare_reid=args.compare_reid)

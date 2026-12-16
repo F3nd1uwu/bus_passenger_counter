@@ -12,6 +12,32 @@ from tools.archive_worker import ReviewRequired, confirmed_day, deliver_complete
 
 
 class ArchiveWorkerTests(unittest.TestCase):
+    def test_worker_selects_osnet_tensorrt_through_real_service_and_detector(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            attempt = root / 'attempt'
+            source = root / 'recording.mp4'
+            source.touch()
+            protocol.write(root / 'lease.json', dict(token='full', expires=time.monotonic() + 60))
+            spec = dict(root=str(root), attempt_dir=str(attempt), token='full', source=str(source),
+                        bus='BENCH', camera='CAM', threads=1, profile='test2', backend='onnx',
+                        inference_backend='cuda', video_decode_backend='nvdec')
+            model = Mock(names={0: 'person'}, task='detect')
+            clock = Mock(payload={}, end_frame=10)
+            settings = Settings(YOLO_TENSORRT_FP16=1, REID_TENSORRT_FP16=1)
+            with patch('config.settings.Settings.from_env', return_value=settings), \
+                    patch('tools.archive_worker.prepare_clock', return_value=clock), \
+                    patch('tools.archive_worker.freeze_recipe') as freeze, \
+                    patch('core.service.ClockMap.load', return_value=clock), \
+                    patch('core.service.os', Mock(getenv=lambda _: str(root / 'osnet-cache'))), \
+                    patch('core.detector.YOLO', return_value=model), \
+                    patch('core.detector.ReIDEncoder', side_effect=RuntimeError('stop after backend selection')) as encoder, \
+                    self.assertLogs(level='ERROR'):
+                execute(spec)
+            self.assertEqual(freeze.call_args.args[0].REID_TENSORRT_FP16, 1)
+            self.assertEqual(encoder.call_args.kwargs, dict(onnx_backend='tensorrt_fp16',
+                             profile_prefix=attempt / 'reid-ort', trt_cache=str(root / 'osnet-cache')))
+
     def test_clock_stage_prepares_without_freezing_count_backend_or_opening_counter(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -21,11 +47,13 @@ class ArchiveWorkerTests(unittest.TestCase):
                         bus='BUS', camera='CAM', threads=1, profile='test2', backend='onnx',
                         inference_backend='cuda', video_decode_backend='nvdec', stage='clock')
             clock = Mock(payload={'source_sha256': 'a' * 64})
-            with patch('tools.archive_worker.prepare_clock', return_value=clock) as prepare, \
+            with patch('config.settings.Settings.from_env', return_value=Settings(YOLO_TENSORRT_FP16=1)), \
+                 patch('tools.archive_worker.prepare_clock', return_value=clock) as prepare, \
                  patch('tools.archive_worker.confirmed_day', return_value='2026-11-01'), \
                  patch('tools.archive_worker.freeze_recipe') as freeze, patch('core.service.run') as run:
                 execute(spec)
             self.assertEqual(prepare.call_args.args[0].ONNX_INFERENCE_BACKEND, 'cpu')
+            self.assertEqual(prepare.call_args.args[0].YOLO_TENSORRT_FP16, 0)
             self.assertEqual(prepare.call_args.args[0].VIDEO_DECODE_BACKEND, 'nvdec')
             freeze.assert_not_called()
             run.assert_not_called()
@@ -92,6 +120,7 @@ class ArchiveWorkerTests(unittest.TestCase):
             freeze_recipe(cfg, path)
             self.assertNotIn('private-connection-password', path.read_text())
             self.assertFalse(any(key.startswith('DB_') for key in protocol.read(path)))
+            self.assertNotIn('YOLO_TENSORRT_FP16', protocol.read(path))
             freeze_recipe(replace(cfg, CPU_THREADS=2, DETECTOR_CPU_THREADS=2), path)
             with self.assertRaises(ReviewRequired):
                 freeze_recipe(replace(cfg, CONFIDENCE=.33), path)

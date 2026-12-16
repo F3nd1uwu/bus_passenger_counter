@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from config.settings import Settings
-from core.onnx_runtime import CUDA_PROVIDER, onnx_session
+from core.onnx_runtime import CUDA_PROVIDER, TENSORRT_PROVIDER, onnx_session
 from tools.check_archive_cuda import check_model
 
 
@@ -48,12 +48,65 @@ class ONNXRuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "CUDA initialization failed"):
             onnx_session("model.onnx", 2, "cuda")
 
+    def test_tensorrt_uses_fp16_and_cuda_for_remaining_nodes(self):
+        providers = [TENSORRT_PROVIDER, CUDA_PROVIDER, "CPUExecutionProvider"]
+        self.ort.get_available_providers.return_value = providers
+        self.session.get_providers.return_value = providers
+        with patch("core.onnx_runtime.os.getenv", return_value="/tmp/engines"):
+            self.assertIs(onnx_session("model.onnx", 1, "tensorrt_fp16"), self.session)
+        trt, cuda, cpu = self.ort.InferenceSession.call_args.kwargs["providers"]
+        self.assertEqual(trt, (TENSORRT_PROVIDER, {"trt_fp16_enable": "True", "trt_engine_cache_enable": "True",
+                                                   "trt_engine_cache_path": "/tmp/engines"}))
+        self.assertEqual((cuda[0], cuda[1]["use_tf32"], cpu), (CUDA_PROVIDER, "0", "CPUExecutionProvider"))
+        self.session.disable_fallback.assert_called_once_with()
+
+    def test_tensorrt_missing_or_inactive_fails(self):
+        with self.assertRaisesRegex(RuntimeError, "TensorrtExecutionProvider unavailable"):
+            onnx_session("model.onnx", 1, "tensorrt_fp16")
+        self.ort.InferenceSession.assert_not_called()
+        self.ort.get_available_providers.return_value.insert(0, TENSORRT_PROVIDER)
+        with self.assertRaisesRegex(RuntimeError, "Tensorrt initialization failed"):
+            onnx_session("model.onnx", 1, "tensorrt_fp16")
+        self.session.disable_fallback.assert_not_called()
+
+    def test_only_person_detector_opts_into_tensorrt(self):
+        from config.profiles import apply_profile
+        from core.detector import PersonDetector
+        cfg = apply_profile(Settings(ONNX_INFERENCE_BACKEND="cuda", YOLO_TENSORRT_FP16=1), "test2")
+        with patch("core.detector.YOLO") as yolo, patch("core.detector.ReIDEncoder") as reid, \
+                patch("core.detector.VestClassifier") as vest, patch("core.onnx_runtime.onnx_session") as setup:
+            yolo.return_value.configure_mock(names={0: "person"}, task="detect")
+            detector = PersonDetector(cfg, onnx_profile_prefix="profile")
+            predictor = Mock()
+            predictor.model.backend.use_io_binding = False
+            detector._configure_onnx(predictor)
+        reid.assert_called_once_with(cfg.path(cfg.REID_MODEL_PATH), "cpu", cfg.CPU_THREADS, onnx_backend="cuda")
+        vest.assert_called_once_with(cfg.path(cfg.VEST_MODEL_PATH), "cpu", cfg.CPU_THREADS, onnx_backend="cuda")
+        setup.assert_called_once_with(cfg.path(cfg.MODEL_PATH), cfg.CPU_THREADS, "tensorrt_fp16", profile_prefix="profile")
+
+    def test_verification_requires_executed_subgraph_and_valid_boxes(self):
+        from tools.evaluate_clip import verify_yolo_prediction
+        detector, result = Mock(), Mock()
+        detector.finish_onnx_profile.return_value = [{"provider": CUDA_PROVIDER, "op_name": "Conv"}]
+        result.boxes.data.cpu().numpy.return_value = np.empty((0, 6))
+        self.assertEqual(verify_yolo_prediction(detector, [result], False)["provider"], CUDA_PROVIDER)
+        with self.assertRaisesRegex(RuntimeError, "No YOLO compute kernels"):
+            verify_yolo_prediction(detector, [result], True)
+        detector.finish_onnx_profile.return_value.append({"provider": TENSORRT_PROVIDER, "op_name": "TRTKernel_graph"})
+        self.assertEqual(verify_yolo_prediction(detector, [result], True)["verified_compute_nodes"], 1)
+        result.boxes.data.cpu().numpy.return_value = np.full((1, 6), np.nan)
+        with self.assertRaisesRegex(RuntimeError, "invalid boxes"):
+            verify_yolo_prediction(detector, [result], True)
+
     def test_cuda_requires_compatible_device_and_models(self):
         cfg = Settings(ONNX_INFERENCE_BACKEND="cuda")
         cfg.validate()
         for updated in (replace(cfg, DEVICE="cuda"), replace(cfg, CPU_DETECTOR_BACKEND="openvino"),
                         replace(cfg, MODEL_PATH="person.pt")):
             with self.subTest(settings=updated), self.assertRaisesRegex(ValueError, "ONNX CUDA"):
+                updated.validate()
+        for updated in (Settings(YOLO_TENSORRT_FP16=1), replace(cfg, YOLO_TENSORRT_FP16=2)):
+            with self.assertRaisesRegex(ValueError, "YOLO_TENSORRT_FP16"):
                 updated.validate()
 
     def test_cuda_check_resolves_dynamic_image_shape_and_checks_kernel_provider(self):

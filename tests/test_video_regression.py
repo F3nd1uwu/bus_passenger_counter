@@ -31,3 +31,9 @@ class VideoRegressionTests(unittest.TestCase):
     def test_empty_door(self):
         report, _ = self.check_interval(35950, 36099)
         self.assertEqual((report["in"], report["out"]), (0, 0))
+
+    def test_frame_stride_stops_at_interval_end(self):
+        with tempfile.TemporaryDirectory(prefix="video-regression-", dir=ROOT / "data") as folder:
+            report = evaluate(Settings(TIME_SOURCE="pts", FRAME_STRIDE=2), 35951, 35953,
+                              Path(folder) / "report.json", compact=True)
+        self.assertEqual((report["frames"], report["last_frame"]), (1, 35952))

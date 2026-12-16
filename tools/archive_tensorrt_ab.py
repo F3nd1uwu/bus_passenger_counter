@@ -1,0 +1,538 @@
+"""Run paired archive benchmarks in one GPU container."""
+import argparse
+from collections import Counter, defaultdict, deque
+from datetime import datetime, timezone
+import hashlib
+import json
+import math
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+from statistics import median
+import subprocess
+import sys
+import tarfile
+from tempfile import mkdtemp
+import time
+
+
+IMAGE = "bus-passenger-counter-archive:a2000-tensorrt-fp16"
+PAIR_ORDER = (("cuda", "trt"), ("trt", "cuda"), ("cuda", "trt"))
+PROVIDERS = {"cuda": "CUDAExecutionProvider", "trt": "TensorrtExecutionProvider"}
+SHIFT_FRAMES = 25
+SHIFT_SECONDS = 2
+REID_CAMERAS = {"CAM_DOOR_02", "CAM_DOOR_03"}
+COMBINED_BACKENDS = {"a": ("cuda", "cuda"), "b": ("trt", "tensorrt_fp16")}
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8-sig"))
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def load_manifest(path):
+    rows = read_json(path)
+    if not isinstance(rows, list) or len(rows) != 4:
+        raise ValueError("Manifest must contain four recordings")
+    for row in rows:
+        if not isinstance(row, dict) or set(row) != {"camera", "video", "clock", "start", "end", "scene"}:
+            raise ValueError("Each recording needs camera, video, clock, start, end and scene")
+        for field in ("camera", "video", "clock", "scene"):
+            if not isinstance(row[field], str) or not row[field].strip():
+                raise ValueError(f"{field} must be a non-empty string")
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", row["camera"]):
+            raise ValueError(f"Invalid camera label: {row['camera']}")
+        if not all(PurePosixPath(row[field]).is_absolute() for field in ("video", "clock")):
+            raise ValueError("Video and clock need absolute paths inside the container")
+        if any(type(row[key]) is not int for key in ("start", "end")) or not 0 <= row["start"] < row["end"]:
+            raise ValueError("Each interval needs integer bounds with 0 <= start < end")
+    for field in ("camera", "video", "clock"):
+        if len({row[field] for row in rows}) != 4:
+            raise ValueError(f"Expected four distinct values for {field}")
+    return rows
+
+
+def normalized_events(events):
+    return [json.dumps({k: v for k, v in event.items() if k not in ("event_id", "identity_id")},
+                       sort_keys=True) for event in events]
+
+
+def compare_events(cuda, trt, *, separate_tracks=False):
+    def anchor(event):
+        return event["frame"] if event["crossing_frame"] is None else event["crossing_frame"]
+
+    def nearest(event, candidates):
+        distances = []
+        for index, other in enumerate(candidates):
+            distance = abs(anchor(other) - anchor(event))
+            if other["event_type"] != event["event_type"] or distance > SHIFT_FRAMES:
+                continue
+            if separate_tracks and event.get("detected_at") and other.get("detected_at"):
+                delta = datetime.fromisoformat(other["detected_at"]) - datetime.fromisoformat(event["detected_at"])
+                if abs(delta.total_seconds()) > SHIFT_SECONDS:
+                    continue
+            distances.append((distance, index))
+        if distances:
+            distance, index = min(distances)
+            if sum(d == distance for d, _ in distances) == 1:
+                return index
+        return None
+
+    left, right = normalized_events(cuda), normalized_events(trt)
+    unmatched_cuda = list(map(json.loads, (Counter(left) - Counter(right)).elements()))
+    unmatched_trt = list(map(json.loads, (Counter(right) - Counter(left)).elements()))
+    track_only = []
+    if separate_tracks:
+        def without_track(event):
+            return json.dumps({key: value for key, value in event.items() if key != "track_id"}, sort_keys=True)
+
+        candidates = defaultdict(deque)
+        for index, event in enumerate(unmatched_trt):
+            candidates[without_track(event)].append(index)
+        paired = set()
+        remaining_cuda = []
+        for old in unmatched_cuda:
+            matches = candidates[without_track(old)]
+            if matches:
+                index = matches.popleft()
+                paired.add(index)
+                track_only.append({"cuda": old, "trt": unmatched_trt[index]})
+            else:
+                remaining_cuda.append(old)
+        unmatched_cuda = remaining_cuda
+        unmatched_trt = [event for index, event in enumerate(unmatched_trt) if index not in paired]
+    matched_cuda, matched_trt = set(), set()
+    shifted, changed = [], []
+    for i, old in enumerate(unmatched_cuda):
+        j = nearest(old, unmatched_trt)
+        if j is None or nearest(unmatched_trt[j], unmatched_cuda) != i:
+            continue
+        new = unmatched_trt[j]
+        matched_cuda.add(i)
+        matched_trt.add(j)
+        delta = anchor(new) - anchor(old)
+        emission_delta = new["frame"] - old["frame"]
+        differences = {k: [old.get(k), new.get(k)] for k in sorted(old.keys() | new.keys())
+                       if old.get(k) != new.get(k)}
+        change = {"crossing_or_emission_delta_frames": delta, "emission_delta_frames": emission_delta,
+                  "changed_fields": differences, "cuda": old, "trt": new}
+        time_shift = separate_tracks and "detected_at" in differences
+        if time_shift and old.get("detected_at") and new.get("detected_at"):
+            change["crossing_time_delta_ms"] = (
+                datetime.fromisoformat(new["detected_at"]) - datetime.fromisoformat(old["detected_at"])
+            ).total_seconds() * 1000
+        (shifted if delta or emission_delta or time_shift else changed).append(change)
+    comparison = {"exact": left == right, "order_only": left != right and Counter(left) == Counter(right),
+                  "cuda_count": len(left), "trt_count": len(right), "shifted": shifted, "changed": changed,
+                  "missing_from_trt": [event for i, event in enumerate(unmatched_cuda) if i not in matched_cuda],
+                  "added_by_trt": [event for i, event in enumerate(unmatched_trt) if i not in matched_trt]}
+    if separate_tracks:
+        comparison["track_only"] = track_only
+    return comparison
+
+
+def validate_report(path, row, variant, warm, *, profile_reid=False, reid_provider=None, compare_reid=False,
+                    warm_pts=False):
+    data = read_json(path)
+    end = row["start"] if warm else row["end"]
+    expected = {"source": row["video"], "clock_map": row["clock"], "start_frame": row["start"],
+                "end_frame": end, "last_frame": end, "frames": end - row["start"] + 1,
+                "frame_stride": 1, "cpu_threads": 1, "image_size": 640, "confidence": 0.30,
+                "model": "models/candidates/person_test2_v2.onnx", "timestamp_basis": "pts" if warm_pts else "camera"}
+    for key, value in expected.items():
+        if data.get(key) != value:
+            raise ValueError(f"{path.name}: expected {key}={value!r}, got {data.get(key)!r}")
+    audit = data["yolo_audit"]
+    if (audit["provider"] != PROVIDERS[variant] or audit["fp16_enabled"] != (variant == "trt")
+            or audit["verified_compute_nodes"] <= 0):
+        raise ValueError(f"{path.name}: provider execution was not verified")
+    profiles = list(path.parent.glob(f"{path.stem}.ort_*.json"))
+    if len(profiles) != 1 or not profiles[0].stat().st_size:
+        raise ValueError(f"{path.name}: expected one non-empty ORT profile")
+    times = {key: data["mean_ms"][key] for key in ("yolo", "reid", "read")}
+    metrics = dict(frames=data["frames"], elapsed_sec=data["elapsed_sec"], steady_fps=audit["steady_fps"],
+                   first_prediction_ms=audit["first_prediction_ms"], mean_ms=times,
+                   profile=profiles[0].name, provider=audit["provider"], verified_compute_nodes=audit["verified_compute_nodes"])
+    if not warm:
+        metrics["steady_mean_ms_yolo"] = audit["steady_mean_ms_yolo"]
+    if ("reid_profile" in data) != profile_reid:
+        raise ValueError(f"{path.name}: unexpected ReID profiling mode")
+    if profile_reid:
+        metrics["reid_profile"] = data["reid_profile"]
+    if reid_provider:
+        audit_reid = data["reid_audit"]
+        expected_reid = PROVIDERS["trt" if reid_provider == "tensorrt_fp16" else "cuda"]
+        profiles_reid = list(path.parent.glob(f"{path.stem}.reid-ort_*.json"))
+        if (audit_reid["provider"] != expected_reid or audit_reid["verified_compute_nodes"] <= 0
+                or len(profiles_reid) != 1 or not profiles_reid[0].stat().st_size):
+            raise ValueError(f"{path.name}: ReID execution was not verified on {expected_reid}")
+        metrics["reid_audit"] = dict(audit_reid, profile=profiles_reid[0].name)
+    if compare_reid:
+        metrics["reid_cosine"] = data["reid_cosine"]
+    values = [metrics[key] for key in ("elapsed_sec", "steady_fps", "first_prediction_ms")] + list(times.values())
+    if not warm:
+        values.append(metrics["steady_mean_ms_yolo"])
+    if any(not math.isfinite(value) or value < 0 for value in values):
+        raise ValueError(f"{path.name}: invalid timing")
+    events = data["events"]
+    if not isinstance(events, list) or any(
+            event.get("camera_id") != row["camera"]
+            or type(event.get("frame")) is not int or not row["start"] <= event["frame"] <= end
+            or "event_type" not in event or "crossing_frame" not in event for event in events):
+        raise ValueError(f"{path.name}: invalid event list")
+    return metrics, events
+
+
+def cpu_stat():
+    path = Path("/sys/fs/cgroup/cpu.stat")
+    try:
+        return {key: int(value) for key, value in (line.split() for line in path.read_text().splitlines())}
+    except OSError:
+        return {}
+
+
+def cache_state(path):
+    return {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in path.iterdir() if p.is_file()}
+
+
+def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, reid_provider=None, compare_reid=False,
+              warm_pts=False):
+    output.mkdir()
+    print(f"Starting {output.name}", flush=True)
+    group_path = output / "group.json"
+    group = {"started_utc": datetime.now(timezone.utc).isoformat(), "completed": False,
+             "variant": variant, "expected_frames": sum(1 if warm else row["end"] - row["start"] + 1 for row in rows)}
+    if reid_provider:
+        group["requested_reid_backend"] = reid_provider
+    write_json(group_path, group)
+    monitor = None
+    if reid_provider:
+        vram_log = output / "vram-mib.txt"
+        with vram_log.open("wb") as stream:
+            try:
+                monitor = subprocess.Popen(
+                    ["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits", "--loop-ms=250"],
+                    stdout=stream, stderr=subprocess.STDOUT)
+            except OSError as error:
+                stream.write(f"VRAM sampling unavailable: {error}\n".encode())
+    before_cpu = cpu_stat()
+    group["started_utc"] = datetime.now(timezone.utc).isoformat()
+    started = time.monotonic()
+    workers = {}
+    try:
+        for row in rows:
+            camera = row["camera"]
+            env = dict(os.environ, CAMERA_ID=camera, YOLO_TENSORRT_FP16=str(int(variant == "trt")),
+                       YOLO_TENSORRT_CACHE_DIR=str(cache / camera) if variant == "trt" else "")
+            command = [sys.executable, "-m", "tools.evaluate_clip", "--profile", "test2",
+                       "--source", row["video"], "--clock-map", row["clock"], "--time-source", "pts" if warm_pts else "camera",
+                       "--start", str(row["start"]), "--end", str(row["start"] if warm else row["end"]),
+                       "--cpu-threads", "1", "--frame-stride", "1", "--compact", "--verify-yolo",
+                       "--output", str(output / f"{camera}.json")]
+            if warm_pts:
+                command.extend(["--video-start", "2026-01-01T00:00:00Z"])
+            if profile_reid:
+                command.append("--profile-reid")
+            if reid_provider:
+                command.extend(["--reid-provider", reid_provider])
+                env["REID_TENSORRT_CACHE_DIR"] = str(cache / f"reid-{camera}")
+            if compare_reid:
+                command.append("--compare-reid")
+            with (output / f"{camera}.log").open("wb") as log:
+                workers[camera] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+    finally:
+        statuses = {camera: process.wait() for camera, process in workers.items()}
+        seconds = time.monotonic() - started
+        after_cpu = cpu_stat()
+        group.update(finished_utc=datetime.now(timezone.utc).isoformat(), wall_seconds=seconds, exit_codes=statuses,
+                     cpu_stat_before=before_cpu, cpu_stat_after=after_cpu,
+                     cpu_stat_delta={k: after_cpu[k] - before_cpu[k] for k in before_cpu.keys() & after_cpu.keys()})
+        if reid_provider:
+            if monitor is not None and monitor.poll() is None:
+                monitor.terminate()
+                monitor.wait()
+            samples = [int(line.strip()) for line in vram_log.read_text().splitlines() if line.strip().isdigit()]
+            group["sampled_peak_gpu_memory_mib"] = max(samples, default=None)
+            group["gpu_memory_samples"] = len(samples)
+        write_json(group_path, group)
+    if any(statuses.values()):
+        raise RuntimeError(f"{output.name}: failed workers {statuses}. See the camera logs.")
+    metrics, events = {}, {}
+    for row in rows:
+        camera = row["camera"]
+        metrics[camera], events[camera] = validate_report(
+            output / f"{camera}.json", row, variant, warm, profile_reid=profile_reid,
+            reid_provider=reid_provider, compare_reid=compare_reid, warm_pts=warm_pts)
+    group["cameras"] = metrics
+    group["frames"] = sum(row["frames"] for row in metrics.values())
+    group["group_fps"] = group["frames"] / seconds
+    group["completed"] = True
+    write_json(group_path, group)
+    print(f"{output.name}: {group['frames']} frames, {seconds:.3f} s", flush=True)
+    return group, events
+
+
+def verify_clocks(rows):
+    for row in rows:
+        if hashlib.sha256(Path(row["clock"]).read_bytes()).hexdigest() != row["clock_sha256"]:
+            raise RuntimeError(f"{row['camera']}: clock map changed during the experiment")
+
+
+def measure_reid(rows, output, cache):
+    pairs = []
+    for number, order in enumerate((("off", "on"), ("on", "off")), 1):
+        groups, events = {}, {}
+        for mode in order:
+            groups[mode], events[mode] = run_group(rows, "cuda", output / f"reid-{number}-{mode}", cache,
+                                                   profile_reid=mode == "on")
+            verify_clocks(rows)
+        comparison = {}
+        for row in rows:
+            camera = row["camera"]
+            off, on = (groups[mode]["cameras"][camera] for mode in ("off", "on"))
+            comparison[camera] = {
+                "events_exact": normalized_events(events["off"][camera]) == normalized_events(events["on"][camera]),
+                "event_counts": {mode: len(events[mode][camera]) for mode in ("off", "on")},
+                "steady_time_overhead_pct": (off["steady_fps"] / on["steady_fps"] - 1) * 100,
+                "reid_ms_per_frame_delta": on["mean_ms"]["reid"] - off["mean_ms"]["reid"],
+            }
+        off_seconds, on_seconds = (groups[mode]["wall_seconds"] for mode in ("off", "on"))
+        pairs.append({"pair": number, "order": order, "off_seconds": off_seconds, "on_seconds": on_seconds,
+                      "wall_overhead_pct": (on_seconds / off_seconds - 1) * 100, "cameras": comparison})
+        write_json(output / "reid_comparison.json", {
+            "pairs": pairs, "all_events_exact": all(camera["events_exact"] for pair in pairs
+                                                   for camera in pair["cameras"].values()),
+        })
+
+
+def warm_model_caches(rows, output, cache, *, warm_pts=False):
+    for row in rows:
+        camera = row["camera"]
+        paths = (cache / camera, cache / f"reid-{camera}")
+        for path in paths:
+            path.mkdir()
+        options = {"warm_pts": True} if warm_pts else {}
+        run_group([row], "trt", output / f"warm-{camera}", cache, warm=True, reid_provider="tensorrt_fp16", **options)
+        for path in paths:
+            if not any(path.glob("*.engine")):
+                raise RuntimeError(f"No TensorRT engine cache for {path.name}")
+    return {path: cache_state(path) for path in cache.iterdir()}
+
+
+def compare_reid_providers(rows, output, cache, *, combined=False):
+    cached = warm_model_caches(rows, output, cache)
+    pairs = []
+    backends = COMBINED_BACKENDS if combined else {"a": ("trt", "cuda"), "b": ("trt", "tensorrt_fp16")}
+    prefix = "combined" if combined else "osnet"
+    if combined:
+        baseline, candidate = (dict(zip(("yolo", "reid"), backends[variant])) for variant in ("a", "b"))
+    else:
+        baseline, candidate = (backends[variant][1] for variant in ("a", "b"))
+    for number, order in enumerate((("a", "b"), ("b", "a")), 1):
+        groups, events = {}, {}
+        for variant in order:
+            folder = output / f"{prefix}-{number}-{variant}"
+            yolo, reid_provider = backends[variant]
+            groups[variant], events[variant] = run_group(
+                rows, yolo, folder, cache, profile_reid=True, reid_provider=reid_provider)
+            try:
+                verify_clocks(rows)
+                if any(cache_state(path) != state for path, state in cached.items()):
+                    raise RuntimeError(f"{folder.name}: TensorRT cache changed during measurement")
+            except (OSError, RuntimeError) as error:
+                groups[variant].update(completed=False, error=str(error))
+                write_json(folder / "group.json", groups[variant])
+                raise
+        a, b = (groups[variant]["wall_seconds"] for variant in ("a", "b"))
+        pairs.append({"pair": number, "order": order, "a_seconds": a, "b_seconds": b, "speedup_a_over_b": a / b,
+                      "events": {row["camera"]: compare_events(events["a"][row["camera"]], events["b"][row["camera"]],
+                                                               separate_tracks=combined)
+                                 for row in rows}})
+        report = {"pairs": pairs, "baseline": baseline, "candidate": candidate, "shift_window_frames": SHIFT_FRAMES}
+        if combined:
+            report["shift_window_seconds"] = SHIFT_SECONDS
+        write_json(output / f"{prefix}_comparison.json", report)
+        if not combined and number == 1:
+            sample_rows = []
+            for row in rows:
+                camera_events = events["a"][row["camera"]]
+                center = camera_events[0]["frame"] if camera_events else (row["start"] + row["end"]) // 2
+                sample_rows.append(dict(row, start=max(row["start"], center - 200),
+                                        end=min(row["end"], center + 200)))
+            if b >= a:
+                break
+    if combined:
+        return
+    similarities = {}
+    for row in sample_rows:
+        camera = row["camera"]
+        cosine, _ = run_group([row], "trt", output / f"cosine-{camera}", cache,
+                              reid_provider="tensorrt_fp16", compare_reid=True)
+        verify_clocks(rows)
+        similarities[camera] = dict(cosine["cameras"][camera]["reid_cosine"], start=row["start"], end=row["end"])
+        write_json(output / "cosine.json", similarities)
+
+
+def run_inside(manifest, output, cache, *, reid=False, reid_fp16=False, combined=False):
+    rows = load_manifest(manifest)
+    if reid or reid_fp16:
+        rows = [row for row in rows if row["camera"] in REID_CAMERAS]
+        if len(rows) != len(REID_CAMERAS):
+            raise ValueError("ReID mode needs CAM_DOOR_02 and CAM_DOOR_03 in the original manifest")
+    hashes = set()
+    for row in rows:
+        raw_clock = Path(row["clock"]).read_bytes()
+        clock = json.loads(raw_clock)
+        if not Path(row["video"]).is_file() or row["end"] >= clock["end_frame"]:
+            raise ValueError(f"{row['camera']}: video missing or interval ends outside the clock map")
+        hashes.add(clock["source_sha256"])
+        row["source_sha256"] = clock["source_sha256"]
+        row["clock_sha256"] = hashlib.sha256(raw_clock).hexdigest()
+    if len(hashes) != len(rows):
+        raise ValueError("The camera clock maps must refer to different video content")
+    write_json(output / "inputs.json", rows)
+    if reid_fp16 or combined:
+        compare_reid_providers(rows, output, cache, combined=combined)
+        return
+    if reid:
+        measure_reid(rows, output, cache)
+        return
+    for row in rows:
+        camera = row["camera"]
+        (cache / camera).mkdir()
+        run_group([row], "trt", output / f"warm-{camera}", cache, warm=True)
+        if not any((cache / camera).glob("*.engine")):
+            raise RuntimeError(f"{camera}: warmup produced no TensorRT engine cache")
+    warm_cache = {row["camera"]: cache_state(cache / row["camera"]) for row in rows}
+
+    pairs = []
+    for number, order in enumerate(PAIR_ORDER, 1):
+        groups, events = {}, {}
+        for variant in order:
+            folder = output / f"pair-{number}-{variant}"
+            groups[variant], events[variant] = run_group(rows, variant, folder, cache)
+            verify_clocks(rows)
+            if variant == "trt":
+                changed = [camera for camera, state in warm_cache.items() if cache_state(cache / camera) != state]
+                if changed:
+                    raise RuntimeError(f"{folder.name}: TensorRT cache changed during measurement for {changed}")
+        comparison = {camera: compare_events(events["cuda"][camera], events["trt"][camera])
+                      for camera in events["cuda"]}
+        cuda_seconds, trt_seconds = (groups[variant]["wall_seconds"] for variant in ("cuda", "trt"))
+        pairs.append({"pair": number, "order": order, "cuda_seconds": cuda_seconds, "trt_seconds": trt_seconds,
+                      "speedup_cuda_over_trt": cuda_seconds / trt_seconds, "events": comparison})
+        write_json(output / "comparison.json", {"pairs": pairs, "shift_window_frames": SHIFT_FRAMES,
+                   "median_speedup": median(pair["speedup_cuda_over_trt"] for pair in pairs),
+                   "all_events_exact": all(result["exact"] for pair in pairs for result in pair["events"].values())})
+
+
+def run_host(manifest, cdi, *, reid=False, reid_fp16=False, combined=False):
+    rows = load_manifest(manifest)
+    cid = subprocess.check_output(["docker", "compose", "ps", "-q", "archive_scheduler"], text=True).strip()
+    if not cid or "\n" in cid:
+        raise ValueError("Run from the Compose directory with one archive_scheduler running")
+    dispatcher = json.loads(subprocess.check_output(
+        ["docker", "exec", cid, "cat", "/app/webstate/dispatcher.json"], text=True))
+    if dispatcher.get("active") != 0 or dispatcher.get("capacity") != 4 or not 0 <= time.time() - dispatcher.get("updated", 0) < 30:
+        raise ValueError("Expected a fresh dispatcher status with active=0 and capacity=4")
+    prefix = "a2000-osnet-" if reid_fp16 else "a2000-reid-" if reid else "a2000-tensorrt-four-"
+    if combined:
+        prefix = "a2000-combined-"
+    out = Path(mkdtemp(prefix=prefix, dir=Path.home()))
+    result, cache = out / "result", out / "cache"
+    for path in (result, cache):
+        path.mkdir(mode=0o700)
+        os.chown(path, 10001, 10001)
+    input_path = out / "manifest.json"
+    write_json(input_path, rows)
+    input_path.chmod(0o644)
+    runner_path = out / "runner.py"
+    shutil.copyfile(Path(__file__), runner_path)
+    runner_path.chmod(0o644)
+    write_json(result / "manifest.json", rows)
+    print(f"Output directory: {result}", flush=True)
+
+    gpu = ["--device", "nvidia.com/gpu=0"] if cdi else ["--gpus", "all"]
+    settings = ["NVIDIA_DRIVER_CAPABILITIES=compute,utility,video", "ONNX_INFERENCE_BACKEND=cuda",
+                "VIDEO_DECODE_BACKEND=nvdec", "DEVICE=cpu", "CPU_DETECTOR_BACKEND=onnx",
+                "DETECTOR_CPU_THREADS=1", "SOURCE_KIND=file", "VIDEO_START=",
+                "OMP_NUM_THREADS=1", "MKL_NUM_THREADS=1", "OPENBLAS_NUM_THREADS=1", "NUMEXPR_NUM_THREADS=1"]
+    command = ["docker", "run", "--rm", "--init", *gpu, "--network", "none", "--read-only",
+               "--tmpfs", "/tmp:rw,exec,size=512m,mode=1777", "--cpus", "6", "--memory", "24g",
+               "--volumes-from", f"{cid}:ro", "-v", f"{result}:/result", "-v", f"{cache}:/cache",
+               "-v", f"{input_path}:/ab-manifest.json:ro",
+               "-v", f"{runner_path}:/ab-runner.py:ro"]
+    env_file = out / "settings.env"
+    monitor = None
+    archive = out.with_suffix(".tar.gz")
+    try:
+        if reid or reid_fp16 or combined:
+            source = Path(__file__).resolve().parents[1]
+            paths = ["core/reid.py", "tools/evaluate_clip.py"]
+            if reid_fp16 or combined:
+                paths.extend(["core/detector.py", "core/onnx_runtime.py"])
+            for name in paths:
+                staged = out / Path(name).name
+                shutil.copyfile(source / name, staged)
+                staged.chmod(0o644)
+                command.extend(["-v", f"{staged}:/app/{name}:ro"])
+        env_file.write_text(subprocess.check_output(
+            ["docker", "exec", cid, "python", "-c",
+             'import os; from config.settings import Settings; print("\\n".join(f"{key}={os.environ[key]}" '
+             'for key in Settings.__dataclass_fields__ if key in os.environ and not key.startswith("DB_")))'],
+            text=True), encoding="utf-8")
+        command.extend(["--env-file", str(env_file)])
+        for setting in settings:
+            command.extend(["-e", setting])
+        image_id = subprocess.check_output(["docker", "image", "inspect", "-f", "{{.Id}}", IMAGE], text=True).strip()
+        write_json(result / "environment.json", {"image": IMAGE, "image_id": image_id, "dispatcher": dispatcher,
+                   "cpu_limit": 6, "memory_limit": "24g", "worker_threads": 1, "gpu_args": gpu})
+        shutil.copyfile(runner_path, result / "runner.py")
+        with (result / "gpu-dmon.txt").open("wb") as log:
+            try:
+                monitor = subprocess.Popen(["nvidia-smi", "dmon", "-s", "um", "-d", "2", "-o", "DT"],
+                                           stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TZ="UTC"))
+            except OSError as error:
+                log.write(f"dmon unavailable: {error}\n".encode())
+        with (result / "docker.log").open("wb") as log:
+            command.extend([image_id, "python", "/ab-runner.py", "/ab-manifest.json", "--inside"])
+            if reid:
+                command.append("--reid")
+            if reid_fp16:
+                command.append("--reid-fp16")
+            if combined:
+                command.append("--combined")
+            subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
+    finally:
+        if monitor is not None and monitor.poll() is None:
+            monitor.terminate()
+            monitor.wait()
+        with tarfile.open(archive, "x:gz") as bundle:
+            bundle.add(result, arcname="result")
+        print(f"Archive: {archive}", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("manifest", type=Path)
+    parser.add_argument("--cdi", action="store_true", help="Use NVIDIA CDI device nvidia.com/gpu=0")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--reid", action="store_true", help="Measure the overhead of ONNX ReID profiling on CUDA")
+    mode.add_argument("--reid-fp16", action="store_true", help="Compare OSNet CUDA and TensorRT while YOLO uses TensorRT")
+    mode.add_argument("--combined", action="store_true", help="Compare both models on CUDA and TensorRT on four cameras")
+    parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = parser.parse_args()
+    if args.inside:
+        run_inside(args.manifest, Path("/result"), Path("/cache"), reid=args.reid, reid_fp16=args.reid_fp16,
+                   combined=args.combined)
+    else:
+        os.umask(0o077)
+        run_host(args.manifest, args.cdi, reid=args.reid, reid_fp16=args.reid_fp16, combined=args.combined)
+
+
+if __name__ == "__main__":
+    main()

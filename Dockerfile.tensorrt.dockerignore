@@ -1,0 +1,12 @@
+**
+!config/
+!config/settings.py
+!core/
+!core/detector.py
+!core/onnx_runtime.py
+!core/reid.py
+!core/service.py
+!tools/
+!tools/archive_worker.py
+!tools/check_archive_cuda.py
+!tools/evaluate_clip.py

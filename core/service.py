@@ -5,6 +5,8 @@ import hashlib
 import json
 import logging
 import math
+import os
+from pathlib import Path
 import signal
 from threading import Event
 import time
@@ -13,7 +15,7 @@ from zoneinfo import ZoneInfo
 import cv2
 import psycopg2
 
-from core.camera_clock import ClockMap
+from core.camera_clock import ClockMap, write_json_atomic
 from core.counter_engine import PassengerCounterEngine
 from core.detector import PersonDetector
 from core.preview_player import PreviewPlayer
@@ -63,6 +65,10 @@ def configuration_key(cfg):
         values.pop('CPU_DETECTOR_BACKEND', None)
     if values.get('ONNX_INFERENCE_BACKEND') == 'cpu':
         values.pop('ONNX_INFERENCE_BACKEND')
+    if not values.get('YOLO_TENSORRT_FP16'):
+        values.pop('YOLO_TENSORRT_FP16', None)
+    if not values.get('REID_TENSORRT_FP16'):
+        values.pop('REID_TENSORRT_FP16', None)
     if cfg.VIDEO_DECODE_BACKEND == "opencv":
         values.pop("VIDEO_DECODE_BACKEND", None)
     if cfg.TRACKING_MODE == "iou":
@@ -145,7 +151,7 @@ def synchronize(store, db):
 
 
 def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
-        max_frames=None, start_frame=0, on_progress=None):
+        max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None):
     cfg.validate()
     if detection_only and not preview:
         raise ValueError("Detection-only mode is available only in the preview module")
@@ -165,7 +171,20 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         if not cfg.CLOCK_MAP_PATH:
             raise ValueError("Build camera time first with tools.build_clock_map and supply --clock-map")
         clock_map = ClockMap.load(cfg.path(cfg.CLOCK_MAP_PATH), cfg)
-    detector = PersonDetector(cfg, detection_only=detection_only)
+    options = {}
+    audit_yolo = False
+    if cfg.REID_TENSORRT_FP16:
+        if onnx_audit_dir is None or detection_only:
+            raise ValueError("TensorRT ReID counting requires an ONNX audit directory")
+        audit_dir = Path(onnx_audit_dir)
+        options["reid_options"] = dict(onnx_backend="tensorrt_fp16", profile_prefix=audit_dir / "reid-ort",
+                                       trt_cache=os.getenv("REID_TENSORRT_CACHE_DIR"))
+        audit_yolo = bool(cfg.YOLO_TENSORRT_FP16)
+        if audit_yolo:
+            options["onnx_profile_prefix"] = audit_dir / "yolo-ort"
+    detector = PersonDetector(cfg, detection_only=detection_only, **options)
+    if cfg.REID_TENSORRT_FP16:
+        write_json_atomic(audit_dir / "reid-audit.json", detector.reid.onnx_audit)
     if not detection_only and cfg.STAFF_MODE == "disabled":
         log.warning("STAFF_MODE=disabled: staff are counted as passengers until the vest model is configured")
     if not detection_only and cfg.CHILD_MODE == "model":
@@ -177,6 +196,7 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
     for sig in (signal.SIGINT, signal.SIGTERM):
         previous_handlers[sig] = signal.signal(sig, lambda *_: stop.set())
     processed = 0
+    prior_processed = 0
     completed = False
     next_frame = start_frame
     source_key = None
@@ -213,6 +233,8 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 saved = store.load()
             ready_to_sync = True
             if saved:
+                if cfg.REID_TENSORRT_FP16:
+                    prior_processed = saved["payload"]["processed_source_frames"]
                 record_totals.restore(saved['payload'], cfg, clock_map)
                 engine = PassengerCounterEngine(cfg, saved["payload"]["engine"])
                 next_frame = saved["payload"]["next_frame"] if kind == "file" else 0
@@ -303,6 +325,16 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 if engine and not warmup and (preview or packet.time_discontinuity):
                     reset_events = engine.reset_tracking()
             detections = detector.detect(packet.image)
+            if audit_yolo:
+                from core.onnx_runtime import TENSORRT_PROVIDER
+                nodes = detector.finish_onnx_profile()
+                count = sum(node.get("provider") == TENSORRT_PROVIDER and
+                            node.get("op_name", "").startswith("TRTKernel_") for node in nodes)
+                if not count:
+                    raise RuntimeError("Archive YOLO did not execute a TensorRT subgraph")
+                write_json_atomic(audit_dir / "yolo-audit.json",
+                                  dict(provider=TENSORRT_PROVIDER, verified_compute_nodes=count))
+                audit_yolo = False
             if warmup:
                 continue
             events = reset_events + (engine.update(packet.image, detections, packet.timestamp,
@@ -313,10 +345,11 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
             if store:
                 buffered_events.extend(events)
             if store and (time.monotonic() - last_checkpoint >= cfg.CHECKPOINT_INTERVAL_SEC or len(buffered_events) >= 500):
+                counters = {"processed_source_frames": prior_processed + processed + 1} if cfg.REID_TENSORRT_FP16 else {}
                 store.save(source_key, {"bus_id": cfg.BUS_ID, "camera_id": cfg.CAMERA_ID,
                                         "engine": engine.snapshot(), "next_frame": next_frame,
                                         "completed": False, "last_media_seconds": last_media_seconds,
-                                        "record_totals": record_totals.snapshot()}, buffered_events)
+                                        "record_totals": record_totals.snapshot(), **counters}, buffered_events)
                 buffered_events.clear()
                 last_checkpoint = time.monotonic()
             for event in events:
@@ -361,10 +394,11 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         if store:
             unresolved = engine.finish() if completed else []
             record_totals.add(unresolved)
+            counters = {"processed_source_frames": prior_processed + processed} if cfg.REID_TENSORRT_FP16 else {}
             store.save(source_key, {"bus_id": cfg.BUS_ID, "camera_id": cfg.CAMERA_ID,
                                     "engine": engine.snapshot(), "next_frame": next_frame,
                                     "completed": completed, "last_media_seconds": last_media_seconds,
-                                    "record_totals": record_totals.snapshot()}, buffered_events + unresolved)
+                                    "record_totals": record_totals.snapshot(), **counters}, buffered_events + unresolved)
         elif preview and engine:
             # A preview stopped by max-frames/Q has no persistent checkpoint.
             # Resolve ready delayed crossings before returning its final totals.

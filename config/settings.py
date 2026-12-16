@@ -45,6 +45,8 @@ class Settings:
     CPU_THREADS: int = 4
     CPU_DETECTOR_BACKEND: str = 'onnx'
     ONNX_INFERENCE_BACKEND: str = "cpu"
+    YOLO_TENSORRT_FP16: int = 0
+    REID_TENSORRT_FP16: int = 0
     DETECTOR_CPU_THREADS: int = 0  # 0 inherits CPU_THREADS; scheduling only
     PERSON_CLASS_ID: int = 0
     CONFIDENCE: float = 0.10
@@ -135,6 +137,12 @@ class Settings:
             raise ValueError('CPU_DETECTOR_BACKEND must be onnx or openvino')
         if self.ONNX_INFERENCE_BACKEND not in {"cpu", "cuda"}:
             raise ValueError("ONNX_INFERENCE_BACKEND must be cpu or cuda")
+        if self.YOLO_TENSORRT_FP16 not in (0, 1) or (
+                self.YOLO_TENSORRT_FP16 and self.ONNX_INFERENCE_BACKEND != "cuda"):
+            raise ValueError("YOLO_TENSORRT_FP16 accepts 0 or 1 and requires ONNX_INFERENCE_BACKEND=cuda when enabled")
+        if self.REID_TENSORRT_FP16 not in (0, 1) or (
+                self.REID_TENSORRT_FP16 and self.ONNX_INFERENCE_BACKEND != "cuda"):
+            raise ValueError("REID_TENSORRT_FP16 accepts 0 or 1 and requires ONNX_INFERENCE_BACKEND=cuda when enabled")
         if self.ONNX_INFERENCE_BACKEND == "cuda":
             if self.DEVICE != "cpu" or self.CPU_DETECTOR_BACKEND != "onnx":
                 raise ValueError("ONNX CUDA requires DEVICE=cpu and CPU_DETECTOR_BACKEND=onnx")

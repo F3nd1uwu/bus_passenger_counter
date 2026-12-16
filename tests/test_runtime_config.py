@@ -22,6 +22,8 @@ class RuntimeConfigurationTests(unittest.TestCase):
         previous.pop('CPU_DETECTOR_BACKEND')
         previous.pop('DETECTOR_CPU_THREADS')
         previous.pop('ONNX_INFERENCE_BACKEND')
+        previous.pop('YOLO_TENSORRT_FP16')
+        previous.pop('REID_TENSORRT_FP16')
         current = configuration_key(cfg)
         with patch('core.service.asdict', return_value=previous):
             self.assertEqual(configuration_key(cfg), current)
@@ -33,6 +35,9 @@ class RuntimeConfigurationTests(unittest.TestCase):
         self.assertNotEqual(configuration_key(cfg), configuration_key(replace(cfg, CPU_DETECTOR_BACKEND='openvino')))
         self.assertNotEqual(configuration_key(cfg), configuration_key(replace(cfg, ONNX_INFERENCE_BACKEND='cuda')))
         self.assertNotEqual(configuration_key(cfg), configuration_key(replace(cfg, VIDEO_DECODE_BACKEND='nvdec')))
+        cuda = replace(cfg, ONNX_INFERENCE_BACKEND='cuda')
+        self.assertNotEqual(configuration_key(cuda), configuration_key(replace(cuda, YOLO_TENSORRT_FP16=1)))
+        self.assertNotEqual(configuration_key(cuda), configuration_key(replace(cuda, REID_TENSORRT_FP16=1)))
 
     def test_camera_file_rename_and_review_note_do_not_reset_hourly_memory(self):
         import json
