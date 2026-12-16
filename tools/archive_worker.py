@@ -24,6 +24,10 @@ def freeze_recipe(cfg, path):
               and k not in ('CPU_THREADS', 'DETECTOR_CPU_THREADS', 'STATE_PATH', 'SYNC_INTERVAL_SEC', 'CHECKPOINT_INTERVAL_SEC')}
     if values.get('ONNX_INFERENCE_BACKEND') == 'cpu':
         values.pop('ONNX_INFERENCE_BACKEND')
+    if not values.get('YOLO_TENSORRT_FP16'):
+        values.pop('YOLO_TENSORRT_FP16', None)
+    if not values.get('REID_TENSORRT_FP16'):
+        values.pop('REID_TENSORRT_FP16', None)
     if cfg.VIDEO_DECODE_BACKEND == 'opencv':
         values.pop('VIDEO_DECODE_BACKEND', None)
     assets = ['MODEL_PATH', 'REID_MODEL_PATH', 'TRACKER_PATH', 'CLOCK_MODEL_PATH']
@@ -166,13 +170,16 @@ def execute(spec):
         publish(phase='starting')
         from config.settings import Settings
         from config.profiles import apply_profile
-        cfg = replace(apply_profile(Settings.from_env(), spec['profile']),
+        defaults = Settings.from_env()
+        cfg = replace(apply_profile(replace(defaults, YOLO_TENSORRT_FP16=0, REID_TENSORRT_FP16=0), spec['profile']),
                       VIDEO_SOURCE=spec['source'], SOURCE_KIND='file', BUS_ID=spec['bus'], CAMERA_ID=spec['camera'],
                       STATE_PATH=str(root / 'counter.sqlite3'), CLOCK_MAP_PATH=str(root / 'clock.json'),
                       TIME_SOURCE='camera', VIDEO_START='', DEVICE='cpu', CPU_THREADS=spec['threads'],
                       DETECTOR_CPU_THREADS=spec['threads'], CPU_DETECTOR_BACKEND=spec['backend'],
                       VIDEO_DECODE_BACKEND=spec.get('video_decode_backend', 'opencv'),
-                      ONNX_INFERENCE_BACKEND='cpu' if stage == 'clock' else spec.get('inference_backend', 'cpu'))
+                      ONNX_INFERENCE_BACKEND='cpu' if stage == 'clock' else spec.get('inference_backend', 'cpu'),
+                      YOLO_TENSORRT_FP16=0 if stage == 'clock' else defaults.YOLO_TENSORRT_FP16,
+                      REID_TENSORRT_FP16=0 if stage == 'clock' else defaults.REID_TENSORRT_FP16)
         cfg.validate()
         if stage == 'count':
             from core.camera_clock import ClockMap
@@ -188,7 +195,15 @@ def execute(spec):
             if stage is None:
                 freeze_recipe(cfg, root / 'recipe.json')
             publish(phase='clock')
-            clock = prepare_clock(cfg, root / 'clock.json', spec.get('clock_library'))
+            started = time.monotonic()
+            try:
+                clock = prepare_clock(cfg, root / 'clock.json', spec.get('clock_library'))
+            finally:
+                if cfg.REID_TENSORRT_FP16:
+                    archive_details['clock_seconds'] = time.monotonic() - started
+        if ('expected_source_sha256' in spec and clock.payload['source_sha256'] != spec['expected_source_sha256']
+                or 'expected_frames' in spec and clock.end_frame != spec['expected_frames']):
+            raise ReviewRequired('Исходник или длина карты не совпадают с манифестом замера.')
         if lease_lost.is_set():
             raise InterruptedError
         if stage == 'clock':
@@ -206,13 +221,24 @@ def execute(spec):
             if values.get('totals_complete') is False:
                 raise ReviewRequired('Старое состояние не содержит полного итога записи через полночь. Нужна проверка администратора.')
             publish(phase='processing', **values)
-        run(cfg, on_progress=report)
+        options = {"onnx_audit_dir": attempt} if cfg.REID_TENSORRT_FP16 else {}
+        started = time.monotonic()
+        try:
+            run(cfg, on_progress=report, **options)
+        finally:
+            if cfg.REID_TENSORRT_FP16:
+                archive_details['count_seconds'] = time.monotonic() - started
         if lease_lost.is_set():
             raise InterruptedError
         publish(phase='syncing')
+        started = time.monotonic()
         if not deliver_completed(cfg):
             raise InterruptedError
+        if cfg.REID_TENSORRT_FP16:
+            archive_details['final_delivery_seconds'] = time.monotonic() - started
         outcome, error = 'succeeded', ''
+        if cfg.REID_TENSORRT_FP16:
+            archive_details['confirmed_monotonic'] = time.monotonic()
     except ReviewRequired as exception:
         outcome, error = 'review', str(exception)
     except InterruptedError:

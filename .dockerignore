@@ -24,6 +24,7 @@ docker-compose.web.yml
 docker-compose.https.yml
 docker-compose.archive.yml
 Dockerfile.worker*
+Dockerfile.tensorrt*
 deploy
 web.env.example
 *.log

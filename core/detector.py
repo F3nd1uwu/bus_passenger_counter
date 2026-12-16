@@ -13,12 +13,13 @@ log = logging.getLogger(__name__)
 
 
 class PersonDetector:
-    def __init__(self, cfg, detection_only=False):
+    def __init__(self, cfg, detection_only=False, *, onnx_profile_prefix=None, reid_options=None):
         # ONNX already owns a bounded thread pool; avoid a second OpenCV pool
         # for the small crop/resize operations in each worker.
         import cv2
         cv2.setNumThreads(1)
         self.cfg = cfg
+        self.onnx_profile_prefix = onnx_profile_prefix
         path = cfg.path(cfg.MODEL_PATH)
         if not path.is_file():
             raise ValueError("MODEL_PATH must point to a local full-person detection model")
@@ -33,8 +34,10 @@ class PersonDetector:
         if not detection_only:
             if not cfg.REID_MODEL_PATH:
                 raise ValueError("Counting requires REID_MODEL_PATH; run python -m tools.prepare_reid")
-            self.reid = ReIDEncoder(cfg.path(cfg.REID_MODEL_PATH), cfg.DEVICE, cfg.CPU_THREADS,
-                                    onnx_backend=cfg.ONNX_INFERENCE_BACKEND)
+            options = {"onnx_backend": cfg.ONNX_INFERENCE_BACKEND}
+            if reid_options:
+                options.update(reid_options)
+            self.reid = ReIDEncoder(cfg.path(cfg.REID_MODEL_PATH), cfg.DEVICE, cfg.CPU_THREADS, **options)
             if cfg.STAFF_MODE == "model":
                 if not cfg.VEST_MODEL_PATH:
                     raise ValueError("STAFF_MODE=model requires VEST_MODEL_PATH")
@@ -75,9 +78,14 @@ class PersonDetector:
             log.info('Person detector: OpenVINO FP32, %s threads; ReID and vest remain ONNX CPU', threads)
         else:
             from core.onnx_runtime import onnx_session
+            inference = "tensorrt_fp16" if self.cfg.YOLO_TENSORRT_FP16 else self.cfg.ONNX_INFERENCE_BACKEND
             backend.session = onnx_session(self.cfg.path(self.cfg.MODEL_PATH), threads,
-                                           self.cfg.ONNX_INFERENCE_BACKEND)
+                                           inference, profile_prefix=self.onnx_profile_prefix)
         self._configured_backend = backend
+
+    def finish_onnx_profile(self):
+        from core.onnx_runtime import profiled_nodes
+        return profiled_nodes(self._configured_backend.session)
 
     def reset(self):
         predictor = self.model.predictor

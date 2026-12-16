@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "6f9c66be2eaa34d35afb60ab7d2158569d841c6d",
+  "source_commit": "ad15d2193bea1f3024931fe1bf545e9b64c04dc6",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
@@ -8,8 +8,8 @@
   "child_filter": "disabled; experimental model assets omitted",
   "files": {
     ".dockerignore": {
-      "sha256": "fbf82b87a6022ca707e043f2cb834dbda31d109b558a0567619595bd277d0b95",
-      "bytes": 315
+      "sha256": "14eccede07fa1c7884633c7b77151ad6a614ae0b5478862a5d45c42b513ae23c",
+      "bytes": 336
     },
     ".editorconfig": {
       "sha256": "d2c034664ed4a0c92b58d4a7e4b68eef7c7a76b07012d799138293eab5f752de",
@@ -100,8 +100,8 @@
       "bytes": 512
     },
     "config/settings.py": {
-      "sha256": "c98a823f432a966cadbc8ad4d4e8913400f77281eac5795e3509c185eea5a07a",
-      "bytes": 8376
+      "sha256": "361e568641d766e33543ccd1dd813adf5bf192359f538a88885f8eed8c02fbe4",
+      "bytes": 8956
     },
     "core/__init__.py": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
@@ -128,8 +128,8 @@
       "bytes": 22087
     },
     "core/detector.py": {
-      "sha256": "183dd0643ee017ed634cb32b3141f75f3c7a55d9a9882f7d73b4375d76636990",
-      "bytes": 10741
+      "sha256": "caedcdcebe2adf305026ec2356a137412da9f58952f2a2023473217ad994d9d2",
+      "bytes": 11199
     },
     "core/door_sensor.py": {
       "sha256": "4ebe17bfe708aad12bf75facdca79c859888d5243cd28c114dc85a8099f2bcc8",
@@ -140,8 +140,8 @@
       "bytes": 4980
     },
     "core/onnx_runtime.py": {
-      "sha256": "5c79ad726bdd2a95cf15a78a8e60714e638f64b5abfe0221e594883650db1a98",
-      "bytes": 1765
+      "sha256": "d0b5bc12313638a7bebfea4921c0108f3493ec013170ca20a924572b8a5fe86d",
+      "bytes": 2951
     },
     "core/openvino_session.py": {
       "sha256": "a85ce1018726250f1c95fda9013e313c618aaf11df091dbe241870d47e43d141",
@@ -156,12 +156,12 @@
       "bytes": 2877
     },
     "core/reid.py": {
-      "sha256": "30eb4ba88ae8407b7ef2ee07ba4a4373000dd4dc956d44e4461a680bfe69e052",
-      "bytes": 3625
+      "sha256": "9cf944a22b2891fbb80551060f956c63347847a99377c42e680b444c4d4d1470",
+      "bytes": 9551
     },
     "core/service.py": {
-      "sha256": "2b31be8686391b5c5d8371adc1485673c2c05dc076288755d4fa28833dcb505e",
-      "bytes": 21888
+      "sha256": "e8401f17ce38a77e6e7450b7abb1f64401589d4d6740e47f1e1b9728d19b936a",
+      "bytes": 23905
     },
     "core/staff_manager.py": {
       "sha256": "ea78b3651a3313351794069880a14311332e0f9ff5640b601f3b3f2284426fa3",
@@ -308,16 +308,16 @@
       "bytes": 3775
     },
     "tools/archive_worker.py": {
-      "sha256": "eb4929b960ef3cf341062eb00cea438cf4265ccf9f350c786c48ab320b235408",
-      "bytes": 11720
+      "sha256": "e5cbd467dbff161b41c37501f0b114e6a9eb1817073ba3387d4808d2646eeb3b",
+      "bytes": 13272
     },
     "tools/build_clock_map.py": {
       "sha256": "4b38f6c368201624a1be991fde5bddfbf0b42c2d83a4d04e135bc39e6652e8e3",
       "bytes": 33019
     },
     "tools/check_archive_cuda.py": {
-      "sha256": "6e95ba3e1b142bd3ca628341a72414f18758416971ef0f708ee1828126473d8d",
-      "bytes": 3601
+      "sha256": "5a1cb476694877cb782fdc624d776950444746c79bc38e09e0598f997faf3fd1",
+      "bytes": 3361
     },
     "tools/review_clock_map.py": {
       "sha256": "4f09c8907e946463a6b87a1ffbc0b40e2f203539a8b25919ec0a0663eab8965a",

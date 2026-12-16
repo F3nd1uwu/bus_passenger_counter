@@ -2,7 +2,6 @@
 import argparse
 from collections import Counter
 from dataclasses import replace
-import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -10,7 +9,7 @@ import numpy as np
 
 from config.profiles import apply_profile
 from config.settings import Settings
-from core.onnx_runtime import CUDA_PROVIDER, onnx_session
+from core.onnx_runtime import CUDA_PROVIDER, onnx_session, profiled_nodes
 from core.video_source import open_capture, source_kind
 
 
@@ -37,11 +36,7 @@ def check_model(path, threads, prefix, *, image_size=None, video=None):
         if video is not None:
             check_video(video)
     finally:
-        profile = Path(session.end_profiling())
-    with profile.open(encoding="utf-8") as stream:
-        events = json.load(stream)
-    nodes = [event.get("args", {}) for event in events
-             if event.get("cat") == "Node" and event.get("name", "").endswith("_kernel_time")]
+        nodes = profiled_nodes(session)
     heavy_nodes = Counter(node.get("provider") for node in nodes if node.get("op_name") in HEAVY_OPS)
     if not heavy_nodes or set(heavy_nodes) != {CUDA_PROVIDER}:
         raise RuntimeError(f"Expected CUDA compute kernels for {path}. Found {dict(heavy_nodes)}")
