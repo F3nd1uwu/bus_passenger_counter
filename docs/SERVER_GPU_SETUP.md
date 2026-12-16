@@ -115,6 +115,65 @@ docker compose exec archive_scheduler nvidia-smi -L
 
 ## Обновление действующего сервера
 
+### Полный прогон через веб-кабинет с чистой БД
+
+Соберите новую поставку рядом с действующей. Скрипт переносит настройки окружения и CDI, а также проверяет, что имена проекта, тома загрузок и тома Caddy совпадают. Для PostgreSQL, веб-кабинета и архивной очереди создаются новые тома. Старые тома и каталог сохраняются для отката.
+
+```bash
+cd /opt
+git clone --branch server --single-branch https://github.com/F3nd1uwu/bus_passenger_counter.git bus-passenger-counter-next &&
+cd /opt/bus-passenger-counter-next &&
+python3 -m tools.verify_release &&
+python3 -m tools.prepare_archive_web_release /opt/bus-passenger-counter
+```
+
+```bash
+cd /opt/bus-passenger-counter-next
+nohup bash -c 'set -e
+docker image inspect bus-passenger-counter:archive-base >/dev/null 2>&1 ||
+  docker build -t bus-passenger-counter:archive-base .
+docker compose build web archive_scheduler
+echo BUILD_OK' > /root/bus-counter-web-build.log 2>&1 </dev/null &
+```
+
+После строки `BUILD_OK` переключите установку. Команда проверяет, что планировщик доступен и в текущий момент свободен.
+
+```bash
+bash -e <<'BASH'
+grep -qx BUILD_OK /root/bus-counter-web-build.log
+cd /opt/bus-passenger-counter
+docker compose exec -T archive_scheduler python -c 'import json, time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); print(s); raise SystemExit(0 if s["active"] == 0 and 0 <= time.time()-s["updated"] < 30 else 1)'
+docker compose down
+cd /opt
+mv -T bus-passenger-counter "bus-passenger-counter-backup-$(date -u +%Y%m%dT%H%M%SZ)"
+mv -T bus-passenger-counter-next bus-passenger-counter
+cd /opt/bus-passenger-counter
+docker compose up -d --wait postgres
+docker compose run --rm --no-deps web_setup
+docker compose up -d --no-deps --wait web
+docker compose up -d --no-deps caddy
+BASH
+```
+
+```bash
+cd /opt/bus-passenger-counter
+docker compose exec web python manage_web.py createsuperuser
+```
+
+Войдите в кабинет, создайте автобус и загрузите четыре исходных MP4, выбрав для каждого свою камеру. Дождитесь окончания всех загрузок. Планировщик запускается отдельной командой, чтобы архивная очередь получила сразу всю партию.
+
+```bash
+cd /opt/bus-passenger-counter
+docker compose up -d --no-deps --wait archive_scheduler
+docker compose exec -T archive_scheduler nvidia-smi -L
+docker compose exec -T archive_scheduler printenv YOLO_TENSORRT_FP16 REID_TENSORRT_FP16
+docker compose ps
+```
+
+Статусы четырёх заданий видны в кабинете. Запуск включает построение карт часов и первичную сборку движков для новых заданий. После успешной доставки скачайте результаты записей из кабинета. Для проверки исполнения TensorRT используйте `yolo-audit.json` и `reid-audit.json` в каталогах попыток под `/app/state/jobs`.
+
+### Обновление с сохранением БД
+
 Дождитесь `active=0` и сохраните PostgreSQL, служебную SQLite и приватные файлы окружения. Сохраняйте исходное имя проекта, список слоёв Compose, тома и сертификаты Caddy. В Git-каталоге ветки `server` используйте `git pull --ff-only origin server`. Для установки без `.git` скачайте и проверьте релиз в отдельном каталоге, затем перенесите в рабочий каталог файлы из `git archive`. Проверьте рабочую копию командой `python3 -m tools.verify_release`.
 
 Для обновления кода одного воркера достаточно `docker compose build archive_scheduler` и `docker compose up -d --no-deps --force-recreate --wait archive_scheduler`. Если релиз меняет веб-кабинет или его миграции, пересоберите `web` и дождитесь его состояния `healthy` перед запуском очереди. При переходе между NVDEC и OpenCV завершите начатые задания. Декодер входит в конфигурацию контрольных точек, от которой зависит возобновление.

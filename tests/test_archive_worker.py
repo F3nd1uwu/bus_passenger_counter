@@ -29,14 +29,16 @@ class ArchiveWorkerTests(unittest.TestCase):
                     patch('tools.archive_worker.prepare_clock', return_value=clock), \
                     patch('tools.archive_worker.freeze_recipe') as freeze, \
                     patch('core.service.ClockMap.load', return_value=clock), \
-                    patch('core.service.os', Mock(getenv=lambda _: str(root / 'osnet-cache'))), \
+                    patch('core.service.os', Mock(getenv=lambda _: None)), \
                     patch('core.detector.YOLO', return_value=model), \
                     patch('core.detector.ReIDEncoder', side_effect=RuntimeError('stop after backend selection')) as encoder, \
                     self.assertLogs(level='ERROR'):
                 execute(spec)
             self.assertEqual(freeze.call_args.args[0].REID_TENSORRT_FP16, 1)
             self.assertEqual(encoder.call_args.kwargs, dict(onnx_backend='tensorrt_fp16',
-                             profile_prefix=attempt / 'reid-ort', trt_cache=str(root / 'osnet-cache')))
+                             profile_prefix=attempt / 'reid-ort', trt_cache=str(root / 'tensorrt' / 'reid')))
+            self.assertTrue((root / 'tensorrt' / 'reid').is_dir())
+            self.assertTrue((root / 'tensorrt' / 'yolo').is_dir())
 
     def test_clock_stage_prepares_without_freezing_count_backend_or_opening_counter(self):
         with tempfile.TemporaryDirectory() as folder:

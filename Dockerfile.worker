@@ -4,12 +4,21 @@ USER root
 COPY requirements-web.txt /app/requirements-web.txt
 ARG INSTALL_OPENVINO=0
 ARG INSTALL_CUDA=0
+ARG INSTALL_TENSORRT=0
 RUN pip install --no-cache-dir -r /app/requirements-web.txt \
     && if [ "$INSTALL_OPENVINO" = "1" ]; then pip install --no-cache-dir openvino==2026.4.1; fi \
     && if [ "$INSTALL_CUDA" = "1" ]; then \
       pip uninstall -y onnxruntime \
       && pip install --no-cache-dir 'onnxruntime-gpu[cuda,cudnn]==1.31.1' av==18.0.0 \
       && pip check; \
+    fi \
+    && if [ "$INSTALL_TENSORRT" = "1" ]; then \
+      test "$INSTALL_CUDA" = "1" \
+      && python -m pip install --no-cache-dir --no-deps \
+         'https://pypi.nvidia.com/tensorrt-cu13-libs/tensorrt_cu13_libs-10.16.1.11-py3-none-manylinux_2_28_x86_64.whl#sha256=91142c8ab3c58bed213cf1a563a6eb4e4f0ac529d05b5f909073acece0e3b712' \
+      && python -c "import sysconfig; print(sysconfig.get_path('purelib') + '/tensorrt_libs')" > /etc/ld.so.conf.d/tensorrt.conf \
+      && ldconfig \
+      && python -m pip check; \
     fi
 COPY --chown=counter:counter core /app/core
 COPY --chown=counter:counter config /app/config
