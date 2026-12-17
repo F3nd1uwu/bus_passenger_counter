@@ -20,7 +20,8 @@ case "${1:-}" in
   apply)
     cd "$staged"
     python3 -m tools.verify_release
-    grep -q '^ARCHIVE_RESET_ID=bus-counter-reset-' .env
+    revision=$(python3 -c 'import json; print(json.load(open("release.json"))["source_commit"])')
+    grep -qx "ARCHIVE_RELEASE_COMMIT=$revision" .env
     images=$(docker compose config --images web archive_scheduler)
     while IFS= read -r image; do docker image inspect "$image" >/dev/null; done <<< "$images"
 

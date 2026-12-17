@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "87da7b75b4244de740f7f9234c89f3ad78648026",
+  "source_commit": "b82172a540c375c4528714ac24197ce0ff4aea8a",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
@@ -356,8 +356,8 @@
       "bytes": 3323
     },
     "tools/switch_archive_web_release.sh": {
-      "sha256": "77ac178ba1e163581f01200090af846a25c9b5c678e1a85ce7c917c52468cac5",
-      "bytes": 1849
+      "sha256": "e0f7dea541e123c3442b465c962fec461f71d8dcfcb3321df70bc8d62f0c8115",
+      "bytes": 1944
     },
     "tools/verify_release.py": {
       "sha256": "2e7599c9dd76eb9fb78bccbc7589dd41979b6a517f5e09df3b7f1702d3c71230",
@@ -484,8 +484,8 @@
       "bytes": 6480
     },
     "web/portal/scheduler.py": {
-      "sha256": "562ca5616b1d4f57aecc3106768048a17c16bb0f9e4e15c36ac45e132402a1cb",
-      "bytes": 15440
+      "sha256": "4e3d2b39023e99d47e69500277baa09185a5af5315b713c15f944cad02dd9ca2",
+      "bytes": 15452
     },
     "web/portal/services.py": {
       "sha256": "d315bdba688a375f8c83e248650de3653d030c34dba9dc41a6dfcc55e4c7bbcf",
