@@ -1,11 +1,19 @@
 # Use after the GPU layer and before the host CDI override.
 services:
   archive_scheduler:
-    image: bus-passenger-counter-archive:tensorrt
+    image: ${ARCHIVE_TENSORRT_IMAGE:-bus-passenger-counter-archive:tensorrt}
     build:
       args:
         INSTALL_TENSORRT: "1"
     environment:
       YOLO_TENSORRT_FP16: "1"
       REID_TENSORRT_FP16: "1"
+      ARCHIVE_MAX_WORKERS: ${ARCHIVE_TENSORRT_MAX_WORKERS:-3}
+      ARCHIVE_TENSORRT_CACHE_ROOT: /app/engines
+      ARCHIVE_TELEMETRY: "1"
+      ARCHIVE_CLOCK_LIBRARY: ""
       ARCHIVE_STALL_TIMEOUT_SEC: ${ARCHIVE_TENSORRT_STALL_TIMEOUT_SEC:-1200}
+    volumes:
+      - archive_engines:/app/engines
+volumes:
+  archive_engines:

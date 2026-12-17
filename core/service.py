@@ -136,13 +136,13 @@ def synchronize(store, db):
         # A remote checkpoint must never get ahead of its delivered events.
         finished = store.pending_count() <= len(events)
         checkpoint = None
+        header = store.checkpoint_header()
         if finished:
-            header = store.checkpoint_header()
             if header is not None and (events or not store.is_synchronized(db, header)):
                 checkpoint = store.load_for_delivery()
         if not events and checkpoint is None:
             return
-        db.deliver(events, checkpoint)
+        db.deliver([dict(event, source_key=header['source_key']) for event in events] if header else events, checkpoint)
         store.acknowledge(events)
         if checkpoint is not None:
             store.mark_synchronized(db, checkpoint)
@@ -151,7 +151,8 @@ def synchronize(store, db):
 
 
 def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
-        max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None, onnx_cache_root=None):
+        max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None, onnx_cache_root=None,
+        onnx_cache_guard=None, on_first_frame=None):
     cfg.validate()
     if detection_only and not preview:
         raise ValueError("Detection-only mode is available only in the preview module")
@@ -178,7 +179,7 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
             raise ValueError("TensorRT ReID counting requires an ONNX audit directory")
         audit_dir = Path(onnx_audit_dir)
         reid_cache = os.getenv("REID_TENSORRT_CACHE_DIR")
-        if not reid_cache and onnx_cache_root is not None:
+        if (onnx_cache_guard or not reid_cache) and onnx_cache_root is not None:
             reid_cache = str(Path(onnx_cache_root) / "reid")
             Path(reid_cache).mkdir(parents=True, exist_ok=True)
         options["reid_options"] = dict(onnx_backend="tensorrt_fp16", profile_prefix=audit_dir / "reid-ort",
@@ -186,7 +187,7 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         audit_yolo = bool(cfg.YOLO_TENSORRT_FP16)
         if audit_yolo:
             options["onnx_profile_prefix"] = audit_dir / "yolo-ort"
-            if not os.getenv("YOLO_TENSORRT_CACHE_DIR") and onnx_cache_root is not None:
+            if (onnx_cache_guard or not os.getenv("YOLO_TENSORRT_CACHE_DIR")) and onnx_cache_root is not None:
                 yolo_cache = Path(onnx_cache_root) / "yolo"
                 yolo_cache.mkdir(parents=True, exist_ok=True)
                 options["yolo_cache"] = yolo_cache
@@ -334,20 +335,17 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                     reset_events = engine.reset_tracking()
             detections = detector.detect(packet.image)
             if audit_yolo:
-                from core.onnx_runtime import TENSORRT_PROVIDER
-                nodes = detector.finish_onnx_profile()
-                count = sum(node.get("provider") == TENSORRT_PROVIDER and
-                            node.get("op_name", "").startswith("TRTKernel_") for node in nodes)
-                if not count:
-                    raise RuntimeError("Archive YOLO did not execute a TensorRT subgraph")
-                write_json_atomic(audit_dir / "yolo-audit.json",
-                                  dict(provider=TENSORRT_PROVIDER, verified_compute_nodes=count))
+                write_json_atomic(audit_dir / "yolo-audit.json", detector.tensorrt_audit())
+                if onnx_cache_guard:
+                    onnx_cache_guard()
                 audit_yolo = False
             if warmup:
                 continue
             events = reset_events + (engine.update(packet.image, detections, packet.timestamp,
                                      child_observations=getattr(detector, 'child_observations', ())) if engine else [])
             record_totals.add(events)
+            if on_first_frame is not None and processed == 0:
+                on_first_frame(packet.index)
             next_frame = packet.index + 1
             last_media_seconds = packet.media_seconds
             if store:
@@ -400,6 +398,8 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         if engine:
             engine.observe_children(getattr(detector, 'finish_children', lambda: [])())
         if store:
+            if onnx_cache_guard and not audit_yolo:
+                onnx_cache_guard()
             unresolved = engine.finish() if completed else []
             record_totals.add(unresolved)
             counters = {"processed_source_frames": prior_processed + processed} if cfg.REID_TENSORRT_FP16 else {}

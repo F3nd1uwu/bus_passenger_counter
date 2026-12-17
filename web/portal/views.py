@@ -2,8 +2,6 @@ from functools import wraps
 import hashlib
 import logging
 import json
-import csv
-import io
 
 from django.contrib import messages
 from django.contrib.auth import update_session_auth_hash
@@ -23,6 +21,7 @@ from .forms import BusForm, ConsoleUserCreateForm, ConsoleUserEditForm, period_f
 from .models import AuditEntry, Bus, ReportExport, User, ProcessingJob
 from . import services
 from . import uploads
+from .video_csv import video_csv
 
 log = logging.getLogger(__name__)
 
@@ -285,16 +284,8 @@ def video_result(request, pk):
     job = getattr(upload, 'job', None)
     if job is None or job.status != ProcessingJob.Status.SUCCEEDED:
         return HttpResponse('Результат доступен после завершения обработки.', status=409)
-    def safe(value):
-        value = str(value)
-        return "'" + value if value.lstrip().startswith(('=', '+', '-', '@', '\t', '\r')) else value
-    stream = io.StringIO(newline='')
-    writer = csv.writer(stream, delimiter=';', lineterminator='\r\n')
-    writer.writerow(['Запись', 'Файл', 'Код автобуса', 'Камера', 'Входы', 'Выходы', 'Завершено'])
-    writer.writerow([safe(v) for v in [upload.pk, upload.original_name, job.bus_id_snapshot, job.camera_id_snapshot,
-                      job.counted_in, job.counted_out, timezone.localtime(job.finished_at).isoformat() if job.finished_at else '']])
     services.audit(request.user, 'Скачан результат видеозаписи', upload.pk)
-    response = HttpResponse(stream.getvalue().encode('utf-8-sig'), content_type='text/csv; charset=utf-8')
+    response = HttpResponse(video_csv(job), content_type='text/csv; charset=utf-8')
     response['Content-Disposition'] = f'attachment; filename="video_{upload.pk}.csv"'
     return response
 

@@ -16,7 +16,7 @@ from django.db import DatabaseError
 from django.utils import timezone
 
 from tools import archive_protocol as protocol
-from tools.archive_resources import ProcessLock, can_start, cpu_capacity, memory_available_mb, rss_mb, cpu_times, idle_cores
+from tools.archive_resources import ProcessLock, can_start, cpu_capacity, memory_available_mb, rss_mb, cpu_times, idle_cores, read
 from . import jobs
 from .models import VideoUpload
 from .uploads import paths
@@ -54,6 +54,9 @@ class Scheduler:
         self.active = {}
         self.stop = Event()
         self.last_cpu = cpu_times()
+        self.started_at = time.time()
+        self.next_sample = 0
+        self.telemetry = os.environ.get('ARCHIVE_TELEMETRY', '0') == '1'
 
     def start(self, job):
         root = self.root / str(job.pk)
@@ -70,6 +73,17 @@ class Scheduler:
                         archive_day=job.archive_day.isoformat() if job.archive_day else None)
         protocol.write(root / 'lease.json', dict(token=token, expires=time.monotonic()+60))
         protocol.write(attempt / 'spec.json', spec)
+        protocol.write(attempt / 'attempt.json', dict(
+            attempt=job.attempts, run=job.archive_runs, stage=spec.get('stage', 'clock_and_count'),
+            started_at=time.time(), settings=dict(
+                release=os.environ.get('ARCHIVE_RELEASE_COMMIT', ''),
+                capacity=min(self.max_workers, math.floor(self.cpu / self.threads)),
+                cpu_budget=self.cpu, cpu_max=read('/sys/fs/cgroup/cpu.max'),
+                memory_max=read('/sys/fs/cgroup/memory.max'), threads=self.threads,
+                profile=self.profile, inference=self.inference_backend, decoder=self.video_decode_backend,
+                frame_stride=os.environ.get('FRAME_STRIDE', '1'),
+                yolo_fp16=os.environ.get('YOLO_TENSORRT_FP16', '0'),
+                reid_fp16=os.environ.get('REID_TENSORRT_FP16', '0'))))
         stream = (attempt / 'worker.log').open('ab')
         env = dict(os.environ, OMP_NUM_THREADS=str(self.threads), MKL_NUM_THREADS=str(self.threads),
                    OPENBLAS_NUM_THREADS='1', NUMEXPR_NUM_THREADS=str(self.threads), PYTHONUNBUFFERED='1')
@@ -137,6 +151,8 @@ class Scheduler:
                     jobs.finish_clock(job, digest=digest, day=day)
             if result['outcome'] != 'clock_ready':
                 jobs.release(job, outcome=result['outcome'], error=result.get('error', ''), max_attempts=self.max_attempts)
+            protocol.write(item['attempt'] / 'scheduler-result.json',
+                           dict(outcome=result['outcome'], finished_at=time.time()))
             del self.active[key]
             log.info('Finished archive job=%s outcome=%s', key, result['outcome'])
 
@@ -170,6 +186,36 @@ class Scheduler:
                 free_cpu -= self.threads
         protocol.write(settings.STATE_DIR / 'dispatcher.json', dict(updated=time.time(), active=len(self.active),
             capacity=min(self.max_workers, math.floor(self.cpu/self.threads)), available_memory_mb=round(available)))
+        if self.telemetry and self.active and time.monotonic() >= self.next_sample:
+            self.next_sample = time.monotonic() + 30
+            self.sample()
+
+    def sample(self):
+        taken = time.time()
+        try:
+            counters = {key: int(value) for key, value in (line.split() for line in
+                        read('/sys/fs/cgroup/cpu.stat').splitlines())}
+        except ValueError:
+            counters = {}
+        gpu = []
+        if self.inference_backend == 'cuda':
+            try:
+                output = subprocess.check_output(['nvidia-smi', '--query-gpu=utilization.gpu,memory.used',
+                    '--format=csv,noheader,nounits'], text=True, timeout=2, stderr=subprocess.DEVNULL)
+                for line in output.splitlines():
+                    utilization, memory = (value.strip() for value in line.split(','))
+                    gpu.append(dict(utilization_pct=int(utilization), memory_mib=int(memory)))
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        for item in self.active.values():
+            progress = protocol.read(item['attempt'] / 'progress.json')
+            job = item['job']
+            row = dict(sample_at=taken, scheduler_started_at=self.started_at, active=len(self.active), gpu=gpu,
+                       cpu_stat=counters, job=job.pk, camera=job.camera_id_snapshot,
+                       phase=job.phase if job.phase == 'preparing_clock' else progress.get('phase', job.phase),
+                       **{key: progress.get(key) for key in ('processed_frame', 'total_frames', 'processing_fps')})
+            with (item['attempt'] / 'telemetry.jsonl').open('a', encoding='utf-8') as stream:
+                stream.write(json.dumps(row, allow_nan=False) + '\n')
 
     def shutdown(self):
         for item in self.active.values():

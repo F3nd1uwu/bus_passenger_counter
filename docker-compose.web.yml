@@ -4,7 +4,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.web
-    image: bus-passenger-counter-web:local
+    image: ${ARCHIVE_WEB_IMAGE:-bus-passenger-counter-web:local}
     env_file: .env.web
     environment:
       WEB_STATE_DIR: /app/webstate
@@ -41,7 +41,7 @@ services:
         max-file: "2"
   web_setup:
     profiles: ["tools"]
-    image: bus-passenger-counter-web:local
+    image: ${ARCHIVE_WEB_IMAGE:-bus-passenger-counter-web:local}
     env_file:
       - .env
       - .env.web

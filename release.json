@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "451eb92f84be28046a990651c68ac8114c58f00c",
+  "source_commit": "87da7b75b4244de740f7f9234c89f3ad78648026",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
@@ -56,20 +56,20 @@
       "bytes": 321
     },
     "Dockerfile.worker": {
-      "sha256": "122ab8f70294bacc4172b2a2b37642818a9ca19e37daae56aafde42b83c8b7f7",
-      "bytes": 1732
+      "sha256": "17e35ecddf1ce025a99065d7132c386b7eca7f7226f899297ac1a2ff5f1470e2",
+      "bytes": 1789
     },
     "Dockerfile.worker.dockerignore": {
-      "sha256": "fabc1e93da8f252deb352d522ae64fb29b0a9f522432959ef55aacdb9ff0abdc",
-      "bytes": 391
+      "sha256": "1c00fe13a74bc9b9608d7d3ed941e96dad55a765093a3a135da9a0d87f3f2daa",
+      "bytes": 417
     },
     "README.md": {
       "sha256": "28598cfabb02d6c67bd8afeca26a16b24ed59112f870ef79ae6775585d4a7f81",
       "bytes": 15852
     },
     "SERVER_GPU_SETUP.md": {
-      "sha256": "6bd6565e6f0a70adafa944bc82ceb4dd5c7347a5f33cc1c4e64b8c678a1127a1",
-      "bytes": 13598
+      "sha256": "53150b7b236c5889f271fb801409cc9965b16686d255e56f6958b71d8cebee38",
+      "bytes": 16263
     },
     "THIRD_PARTY_NOTICES.md": {
       "sha256": "4c049c0c1e61181958f2923e5a3fe7b4a4e8e70384f81a30c78dd881c896fa50",
@@ -128,8 +128,8 @@
       "bytes": 22087
     },
     "core/detector.py": {
-      "sha256": "923b6031125f5eca55558655d0750351c44e94f7d358deff9245788049ab53e8",
-      "bytes": 11480
+      "sha256": "211d2571d1edc78f19c586b6dd5994780933d88a7689eaf9c22346e2aab1bb00",
+      "bytes": 11947
     },
     "core/door_sensor.py": {
       "sha256": "4ebe17bfe708aad12bf75facdca79c859888d5243cd28c114dc85a8099f2bcc8",
@@ -160,8 +160,8 @@
       "bytes": 9551
     },
     "core/service.py": {
-      "sha256": "e162cc64bbce3fa7b93a01709df77931aaa036c39db370ec70886ea561c5160a",
-      "bytes": 24405
+      "sha256": "5b038e5fd97a1fbe5d3de02492089cbea218a232ebe4dc5af84b6733f5d0e408",
+      "bytes": 24368
     },
     "core/staff_manager.py": {
       "sha256": "ea78b3651a3313351794069880a14311332e0f9ff5640b601f3b3f2284426fa3",
@@ -192,32 +192,32 @@
       "bytes": 0
     },
     "database/db_client.py": {
-      "sha256": "be74c5a87e3ba0760f575937e10ad3237f3661a588616745406347d6151da27a",
-      "bytes": 5948
+      "sha256": "2e7737907bfc6da2fb64ce88d0639d3a8e270cb0f21751870188529de2fbd598",
+      "bytes": 6086
     },
     "database/local_store.py": {
       "sha256": "e30b5a3dcfd94e0450b9f52132f62e4f77e24bc1d4749ec305a3d5a4f88cce3a",
       "bytes": 5031
     },
     "database/schema.sql": {
-      "sha256": "f870ac2cac51d8ab52eea6847c5c8b5d36b73f0e375deec6cacf17f52ce5ccee",
-      "bytes": 2313
+      "sha256": "533bf00b6942ef896ee572dd516e511f028f0d409877c7cb66a998d3343e8770",
+      "bytes": 2503
     },
     "deploy/Caddyfile": {
       "sha256": "38f577fb5d5bbee2fbe8853768cf3954398ba23732b841a27376a693fa53117a",
       "bytes": 76
     },
     "docker-compose.archive-fresh.yml": {
-      "sha256": "47bc439cf679a344fbbbc986c9b25a5bc98135d986cd8659154baedda3dbb549",
-      "bytes": 401
+      "sha256": "dce86ca3ff2ba76153edc5de83033f0b2ff54a8af6a6f31c351109af29badd1c",
+      "bytes": 379
     },
     "docker-compose.archive-gpu.yml": {
       "sha256": "3d53f1e795a6aa29d7b6cf35801eb306efdff7cde6d95e810c16c03f416ff121",
       "bytes": 757
     },
     "docker-compose.archive-tensorrt.yml": {
-      "sha256": "971ba71b3cab4b78fffc42264f9d45047ed2d5d23eaa93ec7963fbbdabdb6180",
-      "bytes": 348
+      "sha256": "4c7799f6ebbe118b38c54287ba6b2db0e405e75d5d7353c189bf28e54793aaaf",
+      "bytes": 624
     },
     "docker-compose.archive.yml": {
       "sha256": "b42faa1228c72f9f77a9533bdbec49f02f20b0b6182f54f6cecbeefb2eaec844",
@@ -228,8 +228,8 @@
       "bytes": 1021
     },
     "docker-compose.web.yml": {
-      "sha256": "8f6b4891d298072e778271c393ec2b0b90999a3478d5551b11b23891955d7e7e",
-      "bytes": 1688
+      "sha256": "5de2fe761686f50e220536de2833e22c0c08de329c4895194602d7c80d50d880",
+      "bytes": 1732
     },
     "docker-compose.yml": {
       "sha256": "fc24184a10a2987b4576c5e53c5456ae2db6775b110f117cc435aad857555e0e",
@@ -307,6 +307,10 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "bytes": 0
     },
+    "tools/archive_engines.py": {
+      "sha256": "44ca38d9af13500fb01028b3b8de0a90dc5401f98493f656b2dd9f78f3a6785a",
+      "bytes": 6329
+    },
     "tools/archive_protocol.py": {
       "sha256": "16e3c7c675e23eec75fc6e31c9ad3d021fd5f8736669ef8105d3156fa0ebb701",
       "bytes": 720
@@ -316,8 +320,8 @@
       "bytes": 3775
     },
     "tools/archive_worker.py": {
-      "sha256": "25adef8635e41f7e58bdfb145b84dae173af2193bb357f0ea8036334094760dd",
-      "bytes": 13310
+      "sha256": "88c1502480605875c09f23e6748a30674363de6c2d64c3e4e14b743b03b94e6b",
+      "bytes": 16002
     },
     "tools/build_clock_map.py": {
       "sha256": "4b38f6c368201624a1be991fde5bddfbf0b42c2d83a4d04e135bc39e6652e8e3",
@@ -328,8 +332,8 @@
       "bytes": 3361
     },
     "tools/prepare_archive_web_release.py": {
-      "sha256": "a964dfba67eff5d77e9a843e33ad17d246140c2637fb1bffc119c588d4cc4a06",
-      "bytes": 3542
+      "sha256": "b37b586642fec6060caf10e2ebc62a28cce0d9ead649c95b78007ddf55099b00",
+      "bytes": 5520
     },
     "tools/review_clock_map.py": {
       "sha256": "4f09c8907e946463a6b87a1ffbc0b40e2f203539a8b25919ec0a0663eab8965a",
@@ -350,6 +354,10 @@
     "tools/start_portal.py": {
       "sha256": "b548fff7702222e7b24b437ca75acd89775bf24ccf566ee8a5d064213249c4c7",
       "bytes": 3323
+    },
+    "tools/switch_archive_web_release.sh": {
+      "sha256": "77ac178ba1e163581f01200090af846a25c9b5c678e1a85ce7c917c52468cac5",
+      "bytes": 1849
     },
     "tools/verify_release.py": {
       "sha256": "2e7599c9dd76eb9fb78bccbc7589dd41979b6a517f5e09df3b7f1702d3c71230",
@@ -403,6 +411,10 @@
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "bytes": 0
     },
+    "web/portal/archive_export.py": {
+      "sha256": "c6b08af87fb8ceabb724539b1c7ee7701e11fded8be01a8f3ebab8430a904933",
+      "bytes": 10925
+    },
     "web/portal/auth.py": {
       "sha256": "90ea412d361e345f98b55ea30d81acfdf2d3376d20c98002296e2402dbaf8fbb",
       "bytes": 3176
@@ -426,6 +438,10 @@
     "web/portal/management/commands/__init__.py": {
       "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
       "bytes": 0
+    },
+    "web/portal/management/commands/export_archive_three.py": {
+      "sha256": "62580845c08af26b1cf281e80410a0ba1f3c33afa7f76a0f10e8ecb85299f751",
+      "bytes": 2481
     },
     "web/portal/management/commands/measure_archive_batch.py": {
       "sha256": "2909a40cf74c4e1229895ab1eee351e446feefd39b725c7edc0f2d610809c8b9",
@@ -468,8 +484,8 @@
       "bytes": 6480
     },
     "web/portal/scheduler.py": {
-      "sha256": "080ffb9abdbf0f451096d49e868f5fd96897ecda4017b6db588db08e085d10db",
-      "bytes": 12525
+      "sha256": "562ca5616b1d4f57aecc3106768048a17c16bb0f9e4e15c36ac45e132402a1cb",
+      "bytes": 15440
     },
     "web/portal/services.py": {
       "sha256": "d315bdba688a375f8c83e248650de3653d030c34dba9dc41a6dfcc55e4c7bbcf",
@@ -484,16 +500,20 @@
       "bytes": 711
     },
     "web/portal/uploads.py": {
-      "sha256": "16bd3af66bd9576cb9c578be3615f8c55b2f24000cd941ab8f09221a5a142e02",
-      "bytes": 11442
+      "sha256": "fe73d6c9ccede42889405a6be71d15f448c0011a737e84da85e67c94a7e51722",
+      "bytes": 11492
     },
     "web/portal/urls.py": {
       "sha256": "214a25fd4d10c8043a97b7e8fdbd4f9294eebca3841d6de62dbb9182c8fc5ffb",
       "bytes": 1739
     },
+    "web/portal/video_csv.py": {
+      "sha256": "6ffd1b14d48a289328928d4499e1d818edd01ed37b105704d16fb823e4dfdd5c",
+      "bytes": 887
+    },
     "web/portal/views.py": {
-      "sha256": "c70733805de404a7c8683361bcc914ca6ca9fb499d9b381ece0f48385135b4bc",
-      "bytes": 18787
+      "sha256": "1bc702e726030f5c3218844a448f6a82929d25e14b613d24044f14933b9eb0e1",
+      "bytes": 18125
     },
     "web/static/portal/app.css": {
       "sha256": "22e9b658076c76854c19d51b4c81ae1ea780fd613e759a4c4777cddec41ffed8",

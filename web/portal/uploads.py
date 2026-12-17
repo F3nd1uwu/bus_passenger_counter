@@ -149,7 +149,7 @@ def probe(path):
 def finish(user, pk):
     accessible(user, pk)
     with transaction.atomic():
-        VideoUpload.objects.filter(pk=pk).update(updated_at=timezone.now())
+        VideoUpload.objects.filter(pk=pk).update(received=F('received'))  # Lock without moving the READY timestamp on retry.
         upload = accessible(user, pk)
         if upload.status == VideoUpload.Status.READY:
             from .jobs import enqueue
