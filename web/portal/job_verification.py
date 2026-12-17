@@ -95,6 +95,25 @@ class QueueTests(TestCase):
                 issues = json.load(archive.extractfile('jobs.json'))[0]['issues']
                 self.assertIn('PostgreSQL events by source_key differ from the portal result CSV', issues)
 
+    def test_scheduler_records_cpu_and_gpu_with_current_job_progress(self):
+        from .scheduler import Scheduler
+
+        with tempfile.TemporaryDirectory() as work:
+            path = Path(work)
+            job = jobs.enqueue(self.upload())
+            scheduler = Scheduler()
+            scheduler.inference_backend = 'cuda'
+            scheduler.active[job.pk] = dict(job=job, attempt=path)
+            protocol.write(path / 'progress.json', dict(phase='processing', processed_frame=100, total_frames=300))
+            with patch('web.portal.scheduler.read', return_value='usage_usec 100\nnr_throttled 3'), \
+                    patch('web.portal.scheduler.subprocess.check_output', return_value='75, 1200\n'):
+                scheduler.sample()
+            row = json.loads((path / 'telemetry.jsonl').read_text())
+            self.assertEqual((row['job'], row['active'], row['phase'], row['processed_frame']),
+                             (job.pk, 1, 'processing', 100))
+            self.assertEqual(row['gpu'], [dict(utilization_pct=75, memory_mib=1200)])
+            self.assertEqual(row['cpu_stat']['nr_throttled'], 3)
+
     def test_claim_is_fifo_and_same_camera_cannot_run_twice(self):
         first = jobs.enqueue(self.upload())
         second = jobs.enqueue(self.upload())

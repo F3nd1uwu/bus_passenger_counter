@@ -1,5 +1,6 @@
 """Single-host dispatcher: durable queue + bounded isolated worker processes."""
 from datetime import date
+import json
 import logging
 import math
 import os
