@@ -337,11 +337,12 @@ def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, r
     group["started_utc"] = datetime.now(timezone.utc).isoformat()
     started = time.monotonic()
     records = {}
-    samples = []
+    cpu_samples = []
+    ticks_per_second = os.sysconf("SC_CLK_TCK") if sample_cpu else None
 
     def sample(active):
-        samples.append(dict(monotonic=time.monotonic(), cgroup=cpu_stat(),
-                            threads={camera: thread_cpu(process.pid) for camera, process in active.items()}))
+        cpu_samples.append(dict(monotonic=time.monotonic(), cgroup=cpu_stat(),
+                                threads={camera: thread_cpu(process.pid) for camera, process in active.items()}))
 
     def launch(row):
         camera = row["camera"]
@@ -383,12 +384,12 @@ def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, r
             if monitor is not None and monitor.poll() is None:
                 monitor.terminate()
                 monitor.wait()
-            samples = [int(line.strip()) for line in vram_log.read_text().splitlines() if line.strip().isdigit()]
-            group["sampled_peak_gpu_memory_mib"] = max(samples, default=None)
-            group["gpu_memory_samples"] = len(samples)
+            vram_samples = [int(line.strip()) for line in vram_log.read_text().splitlines() if line.strip().isdigit()]
+            group["sampled_peak_gpu_memory_mib"] = max(vram_samples, default=None)
+            group["gpu_memory_samples"] = len(vram_samples)
         write_json(group_path, group)
         if sample_cpu:
-            write_json(output / "cpu-samples.json", dict(ticks_per_second=os.sysconf("SC_CLK_TCK"), samples=samples))
+            write_json(output / "cpu-samples.json", dict(ticks_per_second=ticks_per_second, samples=cpu_samples))
     if any(statuses.values()):
         raise RuntimeError(f"{output.name}: failed workers {statuses}. See the camera logs.")
     metrics, events, frame_times = {}, {}, {}
@@ -413,7 +414,7 @@ def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, r
         group["full_worker_intervals"] = full_worker_intervals(frame_times, worker_limit)
         if sample_cpu:
             for interval in group["full_worker_intervals"]:
-                interval["cpu"] = interval_cpu(interval, samples, os.sysconf("SC_CLK_TCK"))
+                interval["cpu"] = interval_cpu(interval, cpu_samples, ticks_per_second)
     group["cameras"] = metrics
     group["frames"] = sum(row["frames"] for row in metrics.values())
     group["group_fps"] = group["frames"] / seconds

@@ -286,6 +286,49 @@ class ArchiveTensorRTTests(unittest.TestCase):
         (proc / "stat").write_text("123 (decode (av)) " + " ".join(suffix), encoding="utf-8")
         self.assertEqual(ab.thread_cpu(7, self.root), sample(10.5, 50, 20)["threads"]["CAM"])
 
+    def test_group_keeps_cpu_and_vram_samples_when_both_monitors_run(self):
+        output = self.root / "busy"
+        rows = [dict(row, end=2) for row in self.rows[:2]]
+
+        def fake_monitor(command, *, stdout, stderr):
+            self.assertEqual(command[0], "nvidia-smi")
+            stdout.write(b"512\n1024\n")
+            return Mock(poll=Mock(return_value=0))
+
+        def fake_workers(rows, limit, launch, records, *, sample):
+            active = {}
+            for index, row in enumerate(rows):
+                camera = row["camera"]
+                active[camera] = Mock(pid=index + 10)
+                records[camera] = dict(started_monotonic=101 + index, finished_monotonic=108 + index, exit_code=0)
+                ab.write_json(output / f"{camera}.json", dict(
+                    frame_finished_monotonic=[101 + index, 104 + index, 106 + index], frame_index_mismatches=[],
+                    mean_ms={"counter": 1}, first_frame_read_seconds=0.1, steady_mean_ms={"read": 1}))
+            sample(active)
+            sample(active)
+            return limit
+
+        def fake_validate(*args, **kwargs):
+            return {"frames": 3, "mean_ms": {}}, []
+
+        with patch.object(ab.subprocess, "Popen", side_effect=fake_monitor), \
+                patch.object(ab, "run_workers", side_effect=fake_workers), \
+                patch.object(ab, "validate_report", side_effect=fake_validate), \
+                patch.object(ab, "thread_cpu", return_value={}), \
+                patch.object(ab, "cpu_stat", side_effect=[
+                    {"nr_throttled": n} for n in (10, 11, 13, 14)]), \
+                patch.object(ab.os, "sysconf", return_value=100, create=True), \
+                patch.object(ab.time, "monotonic", side_effect=[100, 103, 105, 110]):
+            group, _ = ab.run_group(rows, "trt", output, self.root, reid_provider="tensorrt_fp16",
+                                    worker_limit=2, sample_cpu=True)
+        self.assertTrue(group["completed"])
+        self.assertEqual(group["sampled_peak_gpu_memory_mib"], 1024)
+        self.assertEqual(group["gpu_memory_samples"], 2)
+        interval, = group["full_worker_intervals"]
+        self.assertEqual(interval["cpu"]["cpu_stat_delta"], {"nr_throttled": 2})
+        samples = ab.read_json(output / "cpu-samples.json")["samples"]
+        self.assertEqual([sample["monotonic"] for sample in samples], [103, 105])
+
     def test_reid_pairs_compare_events_and_estimate_overhead_per_camera(self):
         rows = [dict(camera=camera) for camera in sorted(ab.REID_CAMERAS)]
         calls = []
