@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "b82172a540c375c4528714ac24197ce0ff4aea8a",
+  "source_commit": "ff1116ff74a9d3b87567c444d06a235acb2840a6",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
