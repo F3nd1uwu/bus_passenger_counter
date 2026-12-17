@@ -33,3 +33,5 @@ Follow `.editorconfig` for UTF-8, LF, four spaces in Python, and two in YAML and
 ## Commit & Pull Request Guidelines
 
 Use imperative commit subjects. Develop on `diploma` and package `server` from a committed revision. Summarize changes and checks in PRs, link issues, and use synthetic data in screenshots. See the [packaging workflow](docs/REPOSITORY.md).
+
+Publish completed changes to GitHub on `diploma`. Publish the corresponding minimal deployment package to `server`. Update the A2000 test host in its existing `/opt/bus-passenger-counter` Git checkout with `git pull --ff-only origin server`. Use separate state volumes only when a test needs an empty database or queue.

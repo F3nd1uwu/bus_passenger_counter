@@ -115,49 +115,53 @@ docker compose exec archive_scheduler nvidia-smi -L
 
 ## Обновление действующего сервера
 
-### Три записи через рабочую очередь с TensorRT
+### Обновление из GitHub
 
-Для повторного приёма уже обработанных записей разверните поставку из отдельного каталога. Параметр `--fresh` подключает новые тома PostgreSQL, портала и задач. Прежние тома, загрузки и сертификаты остаются на сервере. Тестовому кабинету нужны свой администратор и карточка автобуса. Для обычного обновления с прежней историей используйте ту же подготовку без `--fresh`.
+На тестовом сервере используйте рабочий Git-каталог `/opt/bus-passenger-counter` с веткой `server`. Сборка выполняется в том же каталоге. В первый раз после подключения TensorRT потребуется прогрев движков. Повторный запуск прогрева с тем же окружением выводит `"reused": true`. Том `archive_engines` сохраняется при пересоздании контейнера.
 
-Разместите полученный архив серверной поставки на сервере. В SSH под root распакуйте его в новый каталог. Здесь `/root/bus-counter-server-three.tar.gz` — архив поставки.
+На Ubuntu под root:
 
 ```bash
-mkdir /opt/bus-passenger-counter-next &&
-tar -xzf /root/bus-counter-server-three.tar.gz -C /opt/bus-passenger-counter-next &&
-cd /opt/bus-passenger-counter-next &&
+cd /opt/bus-passenger-counter
+docker compose exec -T archive_scheduler python -c 'import json,time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); print(s); raise SystemExit(0 if s["active"] == 0 and 0 <= time.time()-s["updated"] < 30 else 1)' &&
+docker compose stop archive_scheduler &&
+git pull --ff-only origin server &&
 python3 -m tools.verify_release &&
-python3 -m tools.prepare_archive_web_release /opt/bus-passenger-counter --fresh
+python3 -m tools.prepare_archive_web_release
 ```
 
-Команда сохраняет существующий CDI последним в `COMPOSE_FILE` и проверяет итоговые 3 воркера, 1 поток, 6 CPU, 24 ГиБ и NVDEC. Общий лимит для других установок настраивается через `ARCHIVE_TENSORRT_MAX_WORKERS`. Сборка использует новые теги образов с ревизией релиза. Старые теги пригодятся для отката.
+Команда сохраняет текущее состояние и существующий CDI последним в `COMPOSE_FILE`. Лимит в режиме TensorRT настраивается через `ARCHIVE_TENSORRT_MAX_WORKERS`, по умолчанию три. Теги образов содержат ревизию релиза. Если на хосте уже используется образ `bus-passenger-counter:archive-base`, Compose переиспользует его при сборке планировщика.
 
 ```bash
-cd /opt/bus-passenger-counter-next
+cd /opt/bus-passenger-counter
 nohup bash -ec '
   docker image inspect bus-passenger-counter:archive-base >/dev/null 2>&1 ||
     docker build -t bus-passenger-counter:archive-base .
   docker compose build web archive_scheduler
-  echo BUILD_OK
-' </dev/null > /root/bus-counter-three-build.log 2>&1 &
-tail -n 25 /root/bus-counter-three-build.log
+  docker compose run --rm --no-deps -T archive_scheduler python -m tools.archive_engines
+  echo UPDATE_OK
+' </dev/null > /root/bus-counter-update.log 2>&1 &
 ```
 
-После `BUILD_OK` выполните переключение. Скрипт проверяет свежий `active=0` непосредственно перед остановкой. Очередь нового кабинета останется выключена до загрузки файлов.
+После `UPDATE_OK` команда `docker compose up -d --wait postgres web caddy archive_scheduler` поднимет кабинет и очередь с прежними данными.
 
-```bash
-nohup bash /opt/bus-passenger-counter-next/tools/switch_archive_web_release.sh apply \
-  </dev/null > /root/bus-counter-three-switch.log 2>&1 &
-tail -n 25 /root/bus-counter-three-switch.log
-```
+### Повтор трёх уже обработанных записей
 
-После `SWITCH_OK` прогрейте движки в штатном образе планировщика. Команда использует синтетический кадр и пакеты OSNet из адаптера. Том `archive_engines` остаётся при пересоздании контейнера. Повторный запуск прогрева с тем же окружением должен вывести `"reused": true`. Ключ кеша зависит от весов, параметров и окружения TensorRT. При смене ключа выполните прогрев перед стартом новых заданий.
+Если нужен чистый повтор, после `UPDATE_OK` запустите следующие команды при остановленном планировщике. Новые тома PostgreSQL, кабинета и задач подключаются в том же Git-каталоге. Общий том видео, прежние БД и сертификаты остаются. В тестовом кабинете понадобятся отдельные администратор и карточка автобуса.
 
 ```bash
 cd /opt/bus-passenger-counter
-nohup docker compose run --rm --no-deps -T archive_scheduler python -m tools.archive_engines   </dev/null > /root/bus-counter-three-warm.log 2>&1 &
-tail -n 30 /root/bus-counter-three-warm.log
+test ! -e .env.before-three &&
+cp -p .env .env.before-three &&
+docker compose stop archive_scheduler web &&
+python3 -m tools.prepare_archive_web_release --fresh &&
+docker compose up -d --wait postgres &&
+docker compose run --rm --no-deps -T web_setup &&
+docker compose up -d --wait web caddy &&
 docker compose exec web python manage_web.py createsuperuser
 ```
+
+Слой чистого прогона выставляет 3 воркера, 1 поток, 6 CPU, 24 ГиБ и NVDEC, даже если в перенесённом `.env` указан лимит 4. Прогретые движки остаются в общем томе.
 
 Откройте кабинет, добавьте тестовый автобус и загрузите три исходных MP4 отдельными загрузками. Для примера выберите CAM_DOOR_02 (16.11.2026), CAM_DOOR_03 (20.11.2026) и CAM_DOOR_04 (21.11.2026). Контроль — 320 718, 359 763 и 385 427 кадров. После успешного прогрева и завершения всех трёх загрузок выполните:
 
@@ -178,10 +182,15 @@ tar -tzf /root/a2000-web-three.tar.gz
 
 В кабинете с прежней историей добавьте `--jobs` и три номера заданий из веб-интерфейса. При несовпадении данных команда сохраняет архив и сообщает об этом в stderr. Проверьте `complete` в `summary.json`, итоги и причины в `jobs.json`. Основное время считается от первого старта до последней подтверждённой доставки в PostgreSQL. Отдельно указано время от готовности последнего MP4. Сравнение ускорения требует CUDA-прогона тех же трёх записей.
 
-Для возврата к прежним данным дождитесь `active=0`, остановите обновлённую установку и верните прежний каталог. Тестовые тома сохранятся.
+Для возврата к прежним данным дождитесь `active=0`. В SSH из того же каталога остановите очередь и веб, восстановите конфигурацию томов и поднимите сервисы. Результаты теста сохранятся в выделенных томах.
 
 ```bash
-bash /opt/bus-passenger-counter/tools/switch_archive_web_release.sh rollback
+cd /opt/bus-passenger-counter
+test -f .env.before-three &&
+docker compose stop archive_scheduler web &&
+cp -p .env.before-three .env &&
+docker compose config --quiet &&
+docker compose up -d --wait postgres web caddy archive_scheduler
 ```
 
 ### Обновление с сохранением БД
