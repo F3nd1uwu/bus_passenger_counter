@@ -8,10 +8,55 @@ from unittest.mock import Mock, patch
 
 from config.settings import Settings
 from tools import archive_protocol as protocol
+from tools import archive_engines as engines
 from tools.archive_worker import ReviewRequired, confirmed_day, deliver_completed, execute, freeze_recipe, prepare_clock
 
 
 class ArchiveWorkerTests(unittest.TestCase):
+    def test_new_jobs_use_verified_shared_engines_and_record_first_frame_and_delivery(self):
+        def fake_warm(cfg, path):
+            for model in ('yolo', 'reid'):
+                (path / model).mkdir()
+                (path / model / 'graph.engine').write_bytes(model.encode())
+            return {}
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            shared = root / 'shared'
+            defaults = Settings(YOLO_TENSORRT_FP16=1, REID_TENSORRT_FP16=1)
+            clock = Mock(payload={'source_sha256': 'a' * 64, 'decode_backend': 'nvdec'}, end_frame=10)
+            with patch.object(engines, 'fingerprint', return_value='a' * 64), \
+                    patch.object(engines, 'warm_models', side_effect=fake_warm) as warm:
+                manifest, _ = engines.prepare(shared, defaults)
+                for number in (7, 42, 761):
+                    job = root / str(number)
+                    attempt = job / 'attempt'
+                    protocol.write(job / 'lease.json', dict(token='t', expires=time.monotonic() + 60))
+
+                    def count(cfg, **options):
+                        options['onnx_cache_guard']()
+                        options['on_first_frame'](0)
+                        self.assertEqual(options['onnx_cache_root'], job / 'prepared-engines')
+
+                    spec = dict(root=str(job), attempt_dir=str(attempt), token='t', source='archive.mp4',
+                                bus='BUS', camera='CAM', threads=1, profile='test2', backend='onnx',
+                                inference_backend='cuda', video_decode_backend='nvdec', stage='count',
+                                archive_sha256='a' * 64, archive_day=None)
+                    with patch.dict('os.environ', ARCHIVE_TENSORRT_CACHE_ROOT=str(shared)), \
+                            patch('config.settings.Settings.from_env', return_value=defaults), \
+                            patch('core.camera_clock.ClockMap.load', return_value=clock), \
+                            patch('tools.archive_worker.confirmed_day', return_value=None), \
+                            patch('tools.archive_worker.deliver_completed', return_value=True), \
+                            patch('core.service.run', side_effect=count):
+                        execute(spec)
+                    self.assertEqual(protocol.read(attempt / 'result.json')['outcome'], 'succeeded')
+                    self.assertEqual(protocol.read(attempt / 'engines.json'), dict(
+                        generation=manifest, verified_after_load=True, verified_after_count=True))
+                    timings = protocol.read(attempt / 'timings.json')
+                    self.assertEqual(timings['first_frame_index'], 0)
+                    self.assertGreaterEqual(timings['delivered_at'], timings['first_frame_at'])
+                warm.assert_called_once()
+
     def test_worker_selects_osnet_tensorrt_through_real_service_and_detector(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

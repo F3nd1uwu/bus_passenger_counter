@@ -23,6 +23,21 @@ from database.local_store import LocalStore
 
 @unittest.skipUnless(os.getenv("TEST_DB_PORT"), "Set TEST_DB_PORT for disposable PostgreSQL tests")
 class PostgresTests(unittest.TestCase):
+    def test_portal_export_uses_exact_checkpoint_key_even_for_same_bus_and_camera(self):
+        from web.portal.archive_export import postgres_rows
+
+        payload = {'bus_id': self.bus, 'camera_id': self.cfg.CAMERA_ID, 'engine': {'day': '2026-11-15'},
+                   'completed': True, 'next_frame': 12, 'processed_source_frames': 12,
+                   'record_totals': {'in': 1, 'out': 0, 'complete': True}}
+        other = self.source_key + '-other'
+        first = self.event()
+        second = self.event()
+        self.db.deliver([dict(first, source_key=self.source_key), dict(second, source_key=other)],
+                        {'source_key': self.source_key, 'revision': 1, 'payload': payload})
+        checkpoint, events = postgres_rows(self.db, self.source_key)
+        self.assertEqual(checkpoint['record_totals'], payload['record_totals'])
+        self.assertEqual([str(event[0]) for event in events], [first['event_id']])
+
     def test_parallel_initialization_of_fresh_schema(self):
         from concurrent.futures import ThreadPoolExecutor
         from threading import Barrier

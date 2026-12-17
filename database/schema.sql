@@ -13,10 +13,12 @@ ALTER TABLE raw_passenger_events ADD COLUMN IF NOT EXISTS identity_id TEXT;
 ALTER TABLE raw_passenger_events ADD COLUMN IF NOT EXISTS traffic_date DATE;
 ALTER TABLE raw_passenger_events ADD COLUMN IF NOT EXISTS counted BOOLEAN NOT NULL DEFAULT FALSE;
 ALTER TABLE raw_passenger_events ADD COLUMN IF NOT EXISTS reason TEXT;
+ALTER TABLE raw_passenger_events ADD COLUMN IF NOT EXISTS source_key TEXT;
 ALTER TABLE raw_passenger_events ALTER COLUMN track_id TYPE BIGINT;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_events_uuid ON raw_passenger_events(event_id);
 CREATE INDEX IF NOT EXISTS idx_events_time_bus ON raw_passenger_events(detected_at, bus_id);
 CREATE INDEX IF NOT EXISTS idx_events_day ON raw_passenger_events(traffic_date, bus_id);
+CREATE INDEX IF NOT EXISTS idx_events_source_key ON raw_passenger_events(source_key) WHERE source_key IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS daily_passenger_traffic (
     traffic_date DATE NOT NULL,

@@ -1,8 +1,9 @@
 """Queue and admission tests, without inference or production databases."""
 from datetime import date, timedelta
-from io import StringIO
+from io import BytesIO, StringIO
 import json
 import tempfile
+import tarfile
 from pathlib import Path
 from unittest.mock import patch
 from uuid import uuid4
@@ -38,6 +39,61 @@ class QueueTests(TestCase):
         upload.status = 'uploading'
         with self.assertRaises(ValueError):
             jobs.enqueue(upload)
+
+    def test_three_job_archive_reconciles_checkpoints_events_and_exact_portal_csv(self):
+        from .archive_export import write_batch
+
+        selected = [jobs.enqueue(self.upload(f'CAM{i}')) for i in range(3)]
+        started = timezone.now() + timedelta(seconds=2)
+        finished = started + timedelta(seconds=10)
+        with tempfile.TemporaryDirectory() as work:
+            root = Path(work)
+            for job in selected:
+                job.status, job.processed_frame, job.total_frames, job.counted_in = 'succeeded', 12, 12, 1
+                job.started_at, job.finished_at, job.archive_sha256 = started, finished, 'b' * 64
+                job.save()
+                path = root / str(job.pk) / 'private-lease-token'
+                protocol.write(path / 'attempt.json', dict(run=1))
+                protocol.write(path / 'result.json', dict(outcome='succeeded', token='private-lease-token'))
+                protocol.write(path / 'timings.json', dict(delivered_at=finished.timestamp()))
+                protocol.write(path / 'engines.json', dict(generation={'key': 'warm'}, verified_after_load=True,
+                                                          verified_after_count=True))
+                for model in ('yolo', 'reid'):
+                    protocol.write(path / f'{model}-audit.json', dict(provider='TensorrtExecutionProvider',
+                                                                       verified_compute_nodes=1))
+                (path / 'telemetry.jsonl').write_text(json.dumps(dict(
+                    scheduler_started_at=1, sample_at=2, cpu_stat={}, gpu=[], job=job.pk)) + '\n')
+            by_key = {str(job.pk): job for job in selected}
+
+            def postgres_rows(db, key):
+                job = by_key[key]
+                checkpoint = dict(revision=1, completed=True, bus=job.bus_id_snapshot, camera=job.camera_id_snapshot,
+                                  next_frame=12, processed_source_frames=12, record_totals={'in': 1, 'out': 0, 'complete': True})
+                return checkpoint, [('event', job.bus_id_snapshot, job.camera_id_snapshot, 'day', 'time', 'IN', True, '', 1)]
+
+            def make_archive(drop_events=False):
+                stream = BytesIO()
+                with patch('web.portal.archive_export.local_checkpoint', side_effect=lambda path:
+                           dict(source_key=path.parent.name, revision=1, outbox=0)), \
+                        patch('web.portal.archive_export.postgres_rows', side_effect=lambda db, key:
+                              (postgres_rows(db, key)[0], []) if drop_events else postgres_rows(db, key)):
+                    complete = write_batch(stream, selected, root, None, 'c' * 40)
+                stream.seek(0)
+                return complete, tarfile.open(fileobj=stream, mode='r:gz')
+
+            complete, archive = make_archive()
+            with archive:
+                self.assertTrue(complete)
+                self.assertEqual(len(archive.extractfile('events.csv').read().splitlines()), 4)
+                self.assertNotIn(b'private-lease-token', archive.extractfile('jobs.json').read())
+                for job in selected:
+                    response = self.client.get(f'/videos/{job.upload_id}/result.csv')
+                    self.assertEqual(archive.extractfile(f'portal/{job.pk}.csv').read(), response.content)
+            complete, archive = make_archive(drop_events=True)
+            with archive:
+                self.assertFalse(complete)
+                issues = json.load(archive.extractfile('jobs.json'))[0]['issues']
+                self.assertIn('PostgreSQL events by source_key differ from the portal result CSV', issues)
 
     def test_claim_is_fifo_and_same_camera_cannot_run_twice(self):
         first = jobs.enqueue(self.upload())

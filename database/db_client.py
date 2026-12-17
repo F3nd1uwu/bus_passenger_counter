@@ -50,10 +50,11 @@ class DatabaseClient:
                     raise ValueError("Unsupported event type")
                 cur.execute(
                     """INSERT INTO raw_passenger_events
-                       (event_id,bus_id,camera_id,detected_at,traffic_date,event_type,track_id,identity_id,counted,reason)
+                       (event_id,bus_id,camera_id,detected_at,traffic_date,event_type,track_id,identity_id,counted,reason,source_key)
                        VALUES (%(event_id)s,%(bus_id)s,%(camera_id)s,%(detected_at)s,%(traffic_date)s,
-                               %(event_type)s,%(track_id)s,%(identity_id)s,%(counted)s,%(reason)s)
-                       ON CONFLICT (event_id) DO NOTHING RETURNING event_id""", event)
+                               %(event_type)s,%(track_id)s,%(identity_id)s,%(counted)s,%(reason)s,%(source_key)s)
+                       ON CONFLICT (event_id) DO NOTHING RETURNING event_id""",
+                    dict(event, source_key=event.get("source_key", checkpoint["source_key"] if checkpoint else None)))
                 inserted = cur.fetchone() is not None
                 if inserted and event["counted"]:
                     inc_in = int(event["event_type"] == "IN")

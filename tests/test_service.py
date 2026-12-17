@@ -91,5 +91,6 @@ class SynchronizationTests(unittest.TestCase):
         self.assertEqual(len(first[0]), 500)
         self.assertIsNone(first[1])
         self.assertEqual(len(last[0]), 1)
+        self.assertEqual({event['source_key'] for event in first[0] + last[0]}, {'source'})
         self.assertEqual(json.loads(last[1]['payload_json']), self.payload)
         self.assertEqual(self.store.pending_count(), 0)

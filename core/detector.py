@@ -91,6 +91,15 @@ class PersonDetector:
         from core.onnx_runtime import profiled_nodes
         return profiled_nodes(self._configured_backend.session)
 
+    def tensorrt_audit(self):
+        from core.onnx_runtime import TENSORRT_PROVIDER
+        nodes = self.finish_onnx_profile()
+        count = sum(node.get("provider") == TENSORRT_PROVIDER and
+                    node.get("op_name", "").startswith("TRTKernel_") for node in nodes)
+        if not count:
+            raise RuntimeError("Archive YOLO did not execute a TensorRT subgraph")
+        return dict(provider=TENSORRT_PROVIDER, verified_compute_nodes=count)
+
     def reset(self):
         predictor = self.model.predictor
         for tracker in getattr(predictor, "trackers", []):

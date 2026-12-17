@@ -6,12 +6,14 @@ import hashlib
 import logging
 import os
 from pathlib import Path
+import shutil
 import signal
 from threading import Event, Thread
 import time
 from zoneinfo import ZoneInfo
 
 from tools import archive_protocol as protocol
+from tools.archive_engines import EngineCacheError, copy_for_attempt, verify_attempt
 from tools.archive_resources import ProcessLock
 
 
@@ -143,6 +145,12 @@ def execute(spec):
     lock = None
     progress = {'token': token, 'phase': 'starting'}
     previous = {}
+    timings = {}
+    shared_cache = None
+
+    def mark(**values):
+        timings.update(values)
+        protocol.write(attempt / 'timings.json', timings)
 
     def interrupted(*_):
         raise InterruptedError('Worker stopped')
@@ -167,6 +175,7 @@ def execute(spec):
         for sig in (signal.SIGTERM, signal.SIGINT):
             previous[sig] = signal.signal(sig, interrupted)
         Thread(target=watchdog, daemon=True).start()
+        mark(worker_started_at=time.time())
         publish(phase='starting')
         from config.settings import Settings
         from config.profiles import apply_profile
@@ -196,11 +205,13 @@ def execute(spec):
                 freeze_recipe(cfg, root / 'recipe.json')
             publish(phase='clock')
             started = time.monotonic()
+            mark(clock_started_at=time.time())
             try:
                 clock = prepare_clock(cfg, root / 'clock.json', spec.get('clock_library'))
             finally:
+                mark(clock_seconds=time.monotonic() - started, clock_finished_at=time.time())
                 if cfg.REID_TENSORRT_FP16:
-                    archive_details['clock_seconds'] = time.monotonic() - started
+                    archive_details['clock_seconds'] = timings['clock_seconds']
         if ('expected_source_sha256' in spec and clock.payload['source_sha256'] != spec['expected_source_sha256']
                 or 'expected_frames' in spec and clock.end_frame != spec['expected_frames']):
             raise ReviewRequired('Исходник или длина карты не совпадают с манифестом замера.')
@@ -221,24 +232,57 @@ def execute(spec):
             if values.get('totals_complete') is False:
                 raise ReviewRequired('Старое состояние не содержит полного итога записи через полночь. Нужна проверка администратора.')
             publish(phase='processing', **values)
-        options = {"onnx_audit_dir": attempt, "onnx_cache_root": root / "tensorrt"} if cfg.REID_TENSORRT_FP16 else {}
+        def first_frame(index):
+            mark(first_frame_at=time.time(), first_frame_index=index)
+
+        options = {"on_first_frame": first_frame}
+        if cfg.REID_TENSORRT_FP16:
+            options.update(onnx_audit_dir=attempt, onnx_cache_root=root / "tensorrt")
+        cache_root = os.getenv('ARCHIVE_TENSORRT_CACHE_ROOT')
+        if cfg.REID_TENSORRT_FP16 and cfg.YOLO_TENSORRT_FP16 and cache_root:
+            shared_cache = root / 'prepared-engines'
+            if shared_cache.exists():
+                shutil.rmtree(shared_cache)
+            mark(cache_copy_started_at=time.time())
+            warm, before = copy_for_attempt(Path(cache_root), cfg, shared_cache)
+            mark(cache_copy_finished_at=time.time())
+            evidence = {'generation': warm, 'verified_after_load': False, 'verified_after_count': False}
+            protocol.write(attempt / 'engines.json', evidence)
+
+            def verify_loaded():
+                verify_attempt(shared_cache, before)
+                evidence['verified_after_load'] = True
+                protocol.write(attempt / 'engines.json', evidence)
+
+            options.update(onnx_cache_root=shared_cache, onnx_cache_guard=verify_loaded)
+            logging.info('Using prepared TensorRT generation %s', warm['key'])
+        mark(count_started_at=time.time())
         started = time.monotonic()
         try:
             run(cfg, on_progress=report, **options)
         finally:
+            mark(count_finished_at=time.time(), count_seconds=time.monotonic() - started)
             if cfg.REID_TENSORRT_FP16:
                 archive_details['count_seconds'] = time.monotonic() - started
+        if shared_cache is not None:
+            verify_attempt(shared_cache, before)
+            evidence['verified_after_count'] = True
+            protocol.write(attempt / 'engines.json', evidence)
         if lease_lost.is_set():
             raise InterruptedError
         publish(phase='syncing')
         started = time.monotonic()
         if not deliver_completed(cfg):
             raise InterruptedError
+        mark(delivered_at=time.time(), delivery_seconds=time.monotonic() - started)
         if cfg.REID_TENSORRT_FP16:
             archive_details['final_delivery_seconds'] = time.monotonic() - started
         outcome, error = 'succeeded', ''
         if cfg.REID_TENSORRT_FP16:
             archive_details['confirmed_monotonic'] = time.monotonic()
+    except EngineCacheError:
+        logging.exception('Prepared TensorRT engines unavailable or modified')
+        outcome, error = 'review', 'Кеш движков TensorRT отсутствует или изменился. Проверьте прогрев.'
     except ReviewRequired as exception:
         outcome, error = 'review', str(exception)
     except InterruptedError:
@@ -246,14 +290,21 @@ def execute(spec):
     except Exception as exception:
         # Detailed diagnostics stay in the private attempt log, not in the UI.
         logging.exception('Archive attempt failed (%s)', type(exception).__name__)
-        outcome, error = 'retry', f'Ошибка обработчика ({type(exception).__name__}). Состояние сохранено для повторного запуска.'
+        if shared_cache is not None and not (attempt / 'yolo-audit.json').exists():
+            outcome, error = 'retry', 'Не подтверждён запуск TensorRT. Проверьте журнал попытки и прогрев.'
+        else:
+            outcome, error = 'retry', f'Ошибка обработчика ({type(exception).__name__}). Состояние сохранено для повторного запуска.'
     finally:
         stop.set()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
         protocol.write(attempt / 'result.json', dict(token=token, outcome=outcome, error=error, **archive_details))
         if lock:
-            lock.close()
+            try:
+                if shared_cache is not None:
+                    shutil.rmtree(shared_cache, ignore_errors=True)
+            finally:
+                lock.close()
 
 
 def main():
