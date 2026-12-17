@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -199,6 +200,91 @@ class ArchiveTensorRTTests(unittest.TestCase):
         interval, = ab.full_worker_intervals({"one": [1, 2, 3, 5], "two": [2, 3, 4, 6]}, 2)
         self.assertEqual(interval["frames"], {"one": 2, "two": 2})
         self.assertEqual(interval["seconds"], 3)
+
+    def test_busy_manifest_and_runner_keep_combined_intervals_with_web_inputs(self):
+        baseline = []
+        jobs = []
+        for i, camera in enumerate(ab.SCALING_CAMERAS, 1):
+            source_hash = hashlib.sha256(f"video {i}".encode()).hexdigest()
+            baseline.append(dict(camera=camera, video=f"/old/{i}.mp4", clock=f"/old/{i}.json",
+                                 start=i * 100, end=i * 100 + i, scene=f"scene {i}",
+                                 source_sha256=source_hash, clock_sha256="a" * 64))
+            jobs.append(dict(id=i, upload_id=f"00000000-0000-4000-8000-{i:012}", status="succeeded",
+                             camera_id_snapshot=camera, archive_sha256=source_hash))
+
+        inputs = self.root / "inputs.json"
+        combined = self.root / "combined.tar.gz"
+        web = self.root / "web.tar.gz"
+        attempts = self.root / "attempts.tar.gz"
+        job_path = self.root / "jobs.json"
+        ab.write_json(inputs, baseline)
+        job_path.write_text("13 objects imported automatically.\n\n" + json.dumps(jobs), encoding="utf-8")
+        with tarfile.open(combined, "w:gz") as archive:
+            archive.add(inputs, "result/inputs.json")
+        with tarfile.open(attempts, "w:gz") as archive:
+            for i, row in enumerate(baseline, 1):
+                clock = self.root / f"{i}.json"
+                ab.write_json(clock, dict(source_sha256=row["source_sha256"], end_frame=10000))
+                archive.add(clock, f"{i}/clock.json")
+        with tarfile.open(web, "w:gz") as archive:
+            archive.add(job_path, "./jobs.json")
+            archive.add(attempts, "./attempts.tar.gz")
+
+        rows = ab.busy_manifest(combined, web)
+        self.assertEqual([row["camera"] for row in rows], list(ab.BUSY_CAMERAS))
+        self.assertEqual([(row["start"], row["end"]) for row in rows],
+                         [(200, 202), (300, 303), (100, 101), (400, 404)])
+        self.assertTrue(rows[0]["video"].endswith("00000000-0000-4000-8000-000000000002.mp4"))
+        for row in rows:
+            i = int(row["camera"][-2:])
+            video = self.root / f"{i}.mp4"
+            video.write_text(f"video {i}", encoding="utf-8")
+            row.update(video=str(video), clock=str(self.root / f"{i}.json"))
+        with patch.object(ab, "load_manifest", return_value=rows[::-1]), patch.object(ab, "measure_scaling") as measure:
+            ab.run_inside(inputs, self.root, self.root, busy=True)
+            measure.assert_called_once_with(rows, self.root, self.root, busy=True)
+        (self.root / "2.json").write_text(json.dumps({"source_sha256": rows[0]["source_sha256"], "end_frame": 9000}))
+        with patch.object(ab, "load_manifest", return_value=rows), self.assertRaisesRegex(ValueError, "clock map differs"):
+            ab.run_inside(inputs, self.root, self.root, busy=True)
+
+    def test_busy_scaling_uses_two_worker_reference_and_cpu_sampling_in_both_series(self):
+        calls = []
+
+        def fake_group(rows, variant, folder, cache, *, reid_provider, worker_limit, cache_camera, sample_cpu):
+            self.assertTrue(sample_cpu)
+            self.assertEqual([row["camera"] for row in rows], list(ab.BUSY_CAMERAS))
+            calls.append(worker_limit)
+            return ({"wall_seconds": 10 + worker_limit, "group_fps": 100},
+                    {row["camera"]: [event(10, event_id=str(len(calls)))] for row in rows})
+
+        rows = [dict(camera=camera, start=100, end=199) for camera in ab.BUSY_CAMERAS]
+        with patch.object(ab, "warm_model_caches"), patch.object(ab, "verify_clocks"), \
+                patch.object(ab, "run_group", fake_group):
+            ab.measure_scaling(rows, self.root, self.root / "cache", busy=True)
+        self.assertEqual(calls, [2, 3, 4, 4, 3, 2])
+        report = ab.read_json(self.root / "scaling.json")
+        self.assertEqual(report["baseline_workers"], 2)
+        self.assertEqual(report["winner"], 2)
+        self.assertTrue(report["all_events_exact"])
+
+    def test_cpu_uses_only_samples_inside_overlap_and_named_thread_deltas(self):
+        def sample(tick, user, system):
+            return dict(monotonic=tick, cgroup={"nr_throttled": int(tick)},
+                        threads={"CAM": {"123:42": dict(name="decode (av)", user_ticks=user, system_ticks=system)}})
+
+        interval = dict(start_monotonic=10, end_monotonic=13, frames={"CAM": 20})
+        result = ab.interval_cpu(interval, [sample(9, 0, 0), sample(10.5, 50, 20),
+                                            sample(12.5, 100, 30), sample(14, 180, 90)], 100)
+        self.assertEqual(result["cpu_stat_delta"], {"nr_throttled": 2})
+        self.assertEqual(result["sampled_seconds"], 2)
+        self.assertEqual(result["top_threads"]["CAM"], [
+            dict(tid=123, name="decode (av)", user_seconds=0.5, system_seconds=0.1, cpu_seconds=0.6)])
+        proc = self.root / "7" / "task" / "123"
+        proc.mkdir(parents=True)
+        suffix = ["0"] * 20
+        suffix[11], suffix[12], suffix[19] = "50", "20", "42"
+        (proc / "stat").write_text("123 (decode (av)) " + " ".join(suffix), encoding="utf-8")
+        self.assertEqual(ab.thread_cpu(7, self.root), sample(10.5, 50, 20)["threads"]["CAM"])
 
     def test_reid_pairs_compare_events_and_estimate_overhead_per_camera(self):
         rows = [dict(camera=camera) for camera in sorted(ab.REID_CAMERAS)]

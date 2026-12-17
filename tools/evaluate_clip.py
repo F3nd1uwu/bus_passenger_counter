@@ -109,6 +109,8 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
     tracker_epoch = 0
     after_first_frame = None
     frame_times, frame_gaps = [], []
+    first_frame_read_seconds = None
+    first_frame_stages = {}
     wall = time.perf_counter()
     try:
         while reader.index <= end:
@@ -118,6 +120,8 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
             read_seconds = time.perf_counter() - tick
             if packet is None or packet.index > end:
                 break
+            if frame_timing and not processed:
+                first_frame_read_seconds = read_seconds
             reset_events = []
             if packet.time_discontinuity:
                 tracker_epoch += 1
@@ -199,6 +203,8 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
             if verify_yolo and processed == 1:
                 after_first_frame = time.perf_counter()
             if frame_timing:
+                if processed == 1:
+                    first_frame_stages = dict(stages)
                 expected = start + (processed - 1) * cfg.FRAME_STRIDE
                 if packet.index != expected:
                     frame_gaps.append([expected, packet.index])
@@ -237,7 +243,10 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
     if reid_profile is not None:
         report["reid_profile"] = reid_profile
     if frame_timing:
-        report.update(frame_finished_monotonic=frame_times, frame_index_mismatches=frame_gaps)
+        report.update(frame_finished_monotonic=frame_times, frame_index_mismatches=frame_gaps,
+                      first_frame_read_seconds=first_frame_read_seconds,
+                      steady_mean_ms={name: (value - first_frame_stages[name]) * 1000 / (processed - 1)
+                                      for name, value in stages.items()} if processed > 1 else {})
     if reid_provider is not None:
         report["reid_audit"] = detector.reid.onnx_audit
     if compare_reid:
