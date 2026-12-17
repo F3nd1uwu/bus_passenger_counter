@@ -41,7 +41,8 @@ def verify_yolo_prediction(detector, results, fp16):
 
 
 def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashes=False,
-             verify_yolo=False, profile_reid=False, reid_provider=None, compare_reid=False):
+             verify_yolo=False, profile_reid=False, reid_provider=None, compare_reid=False,
+             frame_timing=False):
     cfg.validate()
     if source_kind(cfg.VIDEO_SOURCE, cfg.SOURCE_KIND) != "file" or start < 0 or end < start:
         raise ValueError("Evaluation requires a file and 0 <= start <= end")
@@ -107,6 +108,7 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
     pending_frames = {}
     tracker_epoch = 0
     after_first_frame = None
+    frame_times, frame_gaps = [], []
     wall = time.perf_counter()
     try:
         while reader.index <= end:
@@ -196,6 +198,11 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
                 print(json.dumps(progress), flush=True)
             if verify_yolo and processed == 1:
                 after_first_frame = time.perf_counter()
+            if frame_timing:
+                expected = start + (processed - 1) * cfg.FRAME_STRIDE
+                if packet.index != expected:
+                    frame_gaps.append([expected, packet.index])
+                frame_times.append(time.monotonic())
     finally:
         reader.close()
         if writer:
@@ -229,6 +236,8 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
               "tracks": tracks, "events": all_events}
     if reid_profile is not None:
         report["reid_profile"] = reid_profile
+    if frame_timing:
+        report.update(frame_finished_monotonic=frame_times, frame_index_mismatches=frame_gaps)
     if reid_provider is not None:
         report["reid_audit"] = detector.reid.onnx_audit
     if compare_reid:
@@ -248,7 +257,8 @@ def evaluate(cfg, start, end, output, *, video=False, compact=False, frame_hashe
     if not compact:
         np.savez_compressed(output.with_suffix(".features.npz"),
                             features=np.stack(feature_bank) if feature_bank else np.empty((0, detector.reid.dimension), np.float32))
-    print(json.dumps({k: v for k, v in report.items() if k not in {"trace", "tracks", "events"}}, indent=2), flush=True)
+    print(json.dumps({k: v for k, v in report.items() if k not in {
+        "trace", "tracks", "events", "frame_finished_monotonic"}}, indent=2), flush=True)
     return report
 
 
@@ -282,6 +292,7 @@ if __name__ == "__main__":
     parser.add_argument("--frame-stride", type=int)
     parser.add_argument("--compact", action="store_true", help="Save events and totals without per-frame trace/features")
     parser.add_argument("--frame-hashes", action="store_true", help="Record decoded image hashes for temporal annotation verification")
+    parser.add_argument("--frame-timing", action="store_true", help="Record monotonic frame completion times and index mismatches")
     parser.add_argument("--verify-yolo", action="store_true", help="Profile and verify the first GPU YOLO prediction")
     parser.add_argument("--profile-reid", action="store_true", help="Collect aggregate timings for ONNX ReID")
     parser.add_argument("--reid-provider", choices=["cuda", "tensorrt_fp16"],
@@ -307,4 +318,5 @@ if __name__ == "__main__":
             overrides[field] = value
     evaluate(replace(apply_profile(Settings.from_env(), args.profile), **overrides), args.start, args.end, args.output,
              video=args.video, compact=args.compact, frame_hashes=args.frame_hashes, verify_yolo=args.verify_yolo,
-             profile_reid=args.profile_reid, reid_provider=args.reid_provider, compare_reid=args.compare_reid)
+             profile_reid=args.profile_reid, reid_provider=args.reid_provider, compare_reid=args.compare_reid,
+             frame_timing=args.frame_timing)

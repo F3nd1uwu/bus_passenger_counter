@@ -116,7 +116,7 @@ class ArchiveTensorRTTests(unittest.TestCase):
     def test_failed_worker_leaves_group_incomplete(self):
         output = self.root / "failed"
         worker = Mock()
-        worker.wait.return_value = 137
+        worker.poll.return_value = 137
         with patch.object(ab.subprocess, "Popen", return_value=worker):
             with self.assertRaisesRegex(RuntimeError, "failed workers"):
                 ab.run_group(self.rows[:1], "cuda", output, self.root)
@@ -124,6 +124,81 @@ class ArchiveTensorRTTests(unittest.TestCase):
         self.assertFalse(group["completed"])
         self.assertEqual(group["expected_frames"], 10000)
         self.assertEqual(group["exit_codes"], {"CAM1": 137})
+
+    def test_worker_limit_refills_slots_in_order_instead_of_waiting_for_a_wave(self):
+        active = set()
+        launches = []
+        records = {}
+
+        def launch(row):
+            camera = row["camera"]
+            launches.append((camera, sorted(active)))
+            active.add(camera)
+            worker = Mock()
+            ticks = iter([None] * (4 if camera == "CAM1" else 0))
+
+            def poll():
+                if next(ticks, 0) is None:
+                    return None
+                active.remove(camera)
+                return 0
+
+            worker.poll.side_effect = poll
+            return worker
+
+        self.assertEqual(ab.run_workers(self.rows, 2, launch, records), 2)
+        self.assertEqual(launches, [
+            ("CAM1", []), ("CAM2", ["CAM1"]), ("CAM3", ["CAM1"]), ("CAM4", ["CAM1"])])
+        self.assertEqual(list(records), [row["camera"] for row in self.rows])
+        self.assertTrue(all(record["exit_code"] == 0 for record in records.values()))
+        with self.assertRaisesRegex(ValueError, "unique"):
+            ab.run_workers([self.rows[0]] * 2, 1, launch, {})
+
+    def test_scaling_resolves_portal_uploads_by_original_camera_and_content(self):
+        reference = [{"camera": camera, "source_sha256": str(i) * 64}
+                     for i, camera in enumerate(ab.SCALING_CAMERAS, 1)]
+        archive = self.root / "old.tar.gz"
+        path = self.root / "inputs.json"
+        ab.write_json(path, reference[::-1])
+        with tarfile.open(archive, "w:gz") as bundle:
+            bundle.add(path, "result/inputs.json")
+        portal = [[i + 10, f"new-{i}", row["camera"], row["source_sha256"]]
+                  for i, row in enumerate(reference, 1)]
+        with patch.object(ab.subprocess, "check_output", return_value=json.dumps(portal[::-1])):
+            rows = ab.scaling_manifest(archive)
+        self.assertEqual([row["camera"] for row in rows], list(ab.SCALING_CAMERAS))
+        self.assertEqual(rows[0]["video"], "/app/uploads/new-1.mp4")
+        self.assertEqual(rows[0]["clock"], "/app/state/jobs/11/clock.json")
+        self.assertTrue(all((row["start"], row["end"]) == (0, 4999) for row in rows))
+        portal[0][-1] = "different content"
+        with patch.object(ab.subprocess, "check_output", return_value=json.dumps(portal)):
+            with self.assertRaisesRegex(ValueError, "CAM_DOOR_01"):
+                ab.scaling_manifest(archive)
+
+    def test_scaling_runs_both_orders_and_compares_events_to_single_worker(self):
+        calls = []
+
+        def fake_group(rows, variant, folder, cache, *, reid_provider, worker_limit, cache_camera):
+            calls.append(worker_limit)
+            self.assertEqual([row["camera"] for row in rows], list(ab.SCALING_CAMERAS))
+            self.assertEqual((variant, reid_provider, cache_camera), ("trt", "tensorrt_fp16", ab.SCALING_CAMERAS[0]))
+            return ({"wall_seconds": 10 + abs(worker_limit - 2) * 2, "group_fps": 100},
+                    {row["camera"]: [event(10, event_id=str(len(calls)))] for row in rows})
+
+        rows = [dict(camera=camera, start=0, end=4999) for camera in ab.SCALING_CAMERAS]
+        with patch.object(ab, "warm_model_caches") as warm, patch.object(ab, "verify_clocks"), \
+                patch.object(ab, "run_group", fake_group):
+            ab.measure_scaling(rows, self.root, self.root / "cache")
+        warm.assert_called_once_with(rows[:1], self.root, self.root / "cache")
+        self.assertEqual(calls, [1, 2, 3, 4, 4, 3, 2, 1])
+        report = ab.read_json(self.root / "scaling.json")
+        self.assertEqual(report["winner"], 2)
+        self.assertEqual(report["runs"][-2]["baseline_series"], 2)
+        self.assertTrue(all(row["events"]["CAM_DOOR_01"]["exact"] for row in report["runs"]))
+        self.assertIsNone(ab.scaling_winner([{1: 10, 2: 9, 3: 14, 4: 15}, {1: 11, 2: 7, 3: 14, 4: 15}]))
+        interval, = ab.full_worker_intervals({"one": [1, 2, 3, 5], "two": [2, 3, 4, 6]}, 2)
+        self.assertEqual(interval["frames"], {"one": 2, "two": 2})
+        self.assertEqual(interval["seconds"], 3)
 
     def test_reid_pairs_compare_events_and_estimate_overhead_per_camera(self):
         rows = [dict(camera=camera) for camera in sorted(ab.REID_CAMERAS)]

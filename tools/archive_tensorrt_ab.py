@@ -1,5 +1,6 @@
 """Run paired archive benchmarks in one GPU container."""
 import argparse
+from bisect import bisect_right
 from collections import Counter, defaultdict, deque
 from datetime import datetime, timezone
 import hashlib
@@ -24,6 +25,9 @@ SHIFT_FRAMES = 25
 SHIFT_SECONDS = 2
 REID_CAMERAS = {"CAM_DOOR_02", "CAM_DOOR_03"}
 COMBINED_BACKENDS = {"a": ("cuda", "cuda"), "b": ("trt", "tensorrt_fp16")}
+SCALING_CAMERAS = tuple(f"CAM_DOOR_{number:02}" for number in range(1, 5))
+SCALING_FRAMES = 5000
+SCALING_ORDERS = ((1, 2, 3, 4), (4, 3, 2, 1))
 
 
 def read_json(path):
@@ -38,9 +42,12 @@ def load_manifest(path):
     rows = read_json(path)
     if not isinstance(rows, list) or len(rows) != 4:
         raise ValueError("Manifest must contain four recordings")
+    required = {"camera", "video", "clock", "start", "end", "scene"}
     for row in rows:
-        if not isinstance(row, dict) or set(row) != {"camera", "video", "clock", "start", "end", "scene"}:
+        if not isinstance(row, dict) or not required <= row.keys() <= required | {"source_sha256"}:
             raise ValueError("Each recording needs camera, video, clock, start, end and scene")
+        if "source_sha256" in row and not re.fullmatch(r"[a-f0-9]{64}", str(row["source_sha256"])):
+            raise ValueError("Invalid source SHA-256")
         for field in ("camera", "video", "clock", "scene"):
             if not isinstance(row[field], str) or not row[field].strip():
                 raise ValueError(f"{field} must be a non-empty string")
@@ -199,8 +206,60 @@ def cache_state(path):
     return {p.name: (p.stat().st_size, p.stat().st_mtime_ns) for p in path.iterdir() if p.is_file()}
 
 
+def run_workers(rows, limit, launch, records):
+    cameras = [row["camera"] for row in rows]
+    if limit < 1 or len(cameras) != len(set(cameras)):
+        raise ValueError("Worker limit must be positive and camera jobs must be unique")
+    pending = deque(rows)
+    active = {}
+    peak = 0
+    try:
+        while pending or active:
+            while pending and len(active) < limit:
+                row = pending.popleft()
+                camera = row["camera"]
+                records[camera] = {"started_utc": datetime.now(timezone.utc).isoformat(),
+                                   "started_monotonic": time.monotonic()}
+                active[camera] = launch(row)
+                peak = max(peak, len(active))
+            for camera, process in list(active.items()):
+                code = process.poll()
+                if code is not None:
+                    records[camera].update(exit_code=code, finished_monotonic=time.monotonic(),
+                                           finished_utc=datetime.now(timezone.utc).isoformat())
+                    del active[camera]
+            if active and (not pending or len(active) == limit):
+                time.sleep(0.01)
+    finally:
+        for process in active.values():
+            if process.poll() is None:
+                process.terminate()
+        for process in active.values():
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    if list(records) != cameras or peak != min(limit, len(rows)):
+        raise RuntimeError("Unexpected launch order or peak worker count")
+    return peak
+
+
+def full_worker_intervals(frame_times, limit):
+    boundaries = sorted({point for frames in frame_times.values() for point in (frames[0], frames[-1])})
+    intervals = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        active = {camera: frames for camera, frames in frame_times.items() if frames[0] <= start < end <= frames[-1]}
+        if len(active) == limit:
+            counts = {camera: bisect_right(frames, end) - bisect_right(frames, start)
+                      for camera, frames in active.items()}
+            intervals.append(dict(start_monotonic=start, end_monotonic=end, seconds=end - start,
+                                  frames=counts, group_fps=sum(counts.values()) / (end - start)))
+    return intervals
+
+
 def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, reid_provider=None, compare_reid=False,
-              warm_pts=False):
+              warm_pts=False, worker_limit=None, cache_camera=None):
     output.mkdir()
     print(f"Starting {output.name}", flush=True)
     group_path = output / "group.json"
@@ -208,6 +267,8 @@ def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, r
              "variant": variant, "expected_frames": sum(1 if warm else row["end"] - row["start"] + 1 for row in rows)}
     if reid_provider:
         group["requested_reid_backend"] = reid_provider
+    if worker_limit is not None:
+        group.update(worker_limit=worker_limit, launch_order=[row["camera"] for row in rows])
     write_json(group_path, group)
     monitor = None
     if reid_provider:
@@ -222,35 +283,43 @@ def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, r
     before_cpu = cpu_stat()
     group["started_utc"] = datetime.now(timezone.utc).isoformat()
     started = time.monotonic()
-    workers = {}
+    records = {}
+
+    def launch(row):
+        camera = row["camera"]
+        cache_name = cache_camera or camera
+        env = dict(os.environ, CAMERA_ID=camera, YOLO_TENSORRT_FP16=str(int(variant == "trt")),
+                   YOLO_TENSORRT_CACHE_DIR=str(cache / cache_name) if variant == "trt" else "")
+        command = [sys.executable, "-m", "tools.evaluate_clip", "--profile", "test2",
+                   "--source", row["video"], "--clock-map", row["clock"], "--time-source", "pts" if warm_pts else "camera",
+                   "--start", str(row["start"]), "--end", str(row["start"] if warm else row["end"]),
+                   "--cpu-threads", "1", "--frame-stride", "1", "--compact", "--verify-yolo",
+                   "--output", str(output / f"{camera}.json")]
+        if warm_pts:
+            command.extend(["--video-start", "2026-01-01T00:00:00Z"])
+        if profile_reid:
+            command.append("--profile-reid")
+        if reid_provider:
+            command.extend(["--reid-provider", reid_provider])
+            env["REID_TENSORRT_CACHE_DIR"] = str(cache / f"reid-{cache_name}")
+        if compare_reid:
+            command.append("--compare-reid")
+        if worker_limit is not None:
+            command.append("--frame-timing")
+        with (output / f"{camera}.log").open("wb") as log:
+            return subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+
     try:
-        for row in rows:
-            camera = row["camera"]
-            env = dict(os.environ, CAMERA_ID=camera, YOLO_TENSORRT_FP16=str(int(variant == "trt")),
-                       YOLO_TENSORRT_CACHE_DIR=str(cache / camera) if variant == "trt" else "")
-            command = [sys.executable, "-m", "tools.evaluate_clip", "--profile", "test2",
-                       "--source", row["video"], "--clock-map", row["clock"], "--time-source", "pts" if warm_pts else "camera",
-                       "--start", str(row["start"]), "--end", str(row["start"] if warm else row["end"]),
-                       "--cpu-threads", "1", "--frame-stride", "1", "--compact", "--verify-yolo",
-                       "--output", str(output / f"{camera}.json")]
-            if warm_pts:
-                command.extend(["--video-start", "2026-01-01T00:00:00Z"])
-            if profile_reid:
-                command.append("--profile-reid")
-            if reid_provider:
-                command.extend(["--reid-provider", reid_provider])
-                env["REID_TENSORRT_CACHE_DIR"] = str(cache / f"reid-{camera}")
-            if compare_reid:
-                command.append("--compare-reid")
-            with (output / f"{camera}.log").open("wb") as log:
-                workers[camera] = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+        group["peak_worker_count"] = run_workers(rows, worker_limit or len(rows), launch, records)
     finally:
-        statuses = {camera: process.wait() for camera, process in workers.items()}
-        seconds = time.monotonic() - started
+        statuses = {camera: record["exit_code"] for camera, record in records.items() if "exit_code" in record}
+        seconds = max((record["finished_monotonic"] for record in records.values() if "finished_monotonic" in record),
+                      default=time.monotonic()) - next(iter(records.values()), {}).get("started_monotonic", started)
         after_cpu = cpu_stat()
         group.update(finished_utc=datetime.now(timezone.utc).isoformat(), wall_seconds=seconds, exit_codes=statuses,
                      cpu_stat_before=before_cpu, cpu_stat_after=after_cpu,
-                     cpu_stat_delta={k: after_cpu[k] - before_cpu[k] for k in before_cpu.keys() & after_cpu.keys()})
+                     cpu_stat_delta={k: after_cpu[k] - before_cpu[k] for k in before_cpu.keys() & after_cpu.keys()},
+                     workers=records)
         if reid_provider:
             if monitor is not None and monitor.poll() is None:
                 monitor.terminate()
@@ -261,12 +330,23 @@ def run_group(rows, variant, output, cache, *, warm=False, profile_reid=False, r
         write_json(group_path, group)
     if any(statuses.values()):
         raise RuntimeError(f"{output.name}: failed workers {statuses}. See the camera logs.")
-    metrics, events = {}, {}
+    metrics, events, frame_times = {}, {}, {}
     for row in rows:
         camera = row["camera"]
         metrics[camera], events[camera] = validate_report(
             output / f"{camera}.json", row, variant, warm, profile_reid=profile_reid,
             reid_provider=reid_provider, compare_reid=compare_reid, warm_pts=warm_pts)
+        if worker_limit is not None:
+            data = read_json(output / f"{camera}.json")
+            times = data["frame_finished_monotonic"]
+            if (data["frame_index_mismatches"] or len(times) != metrics[camera]["frames"]
+                    or any(not math.isfinite(value) for value in times)
+                    or any(b < a for a, b in zip(times, times[1:]))):
+                raise ValueError(f"{camera}: invalid frame sequence or frame timings")
+            frame_times[camera] = times
+            metrics[camera]["mean_ms"]["counter"] = data["mean_ms"]["counter"]
+    if worker_limit is not None:
+        group["full_worker_intervals"] = full_worker_intervals(frame_times, worker_limit)
     group["cameras"] = metrics
     group["frames"] = sum(row["frames"] for row in metrics.values())
     group["group_fps"] = group["frames"] / seconds
@@ -280,6 +360,99 @@ def verify_clocks(rows):
     for row in rows:
         if hashlib.sha256(Path(row["clock"]).read_bytes()).hexdigest() != row["clock_sha256"]:
             raise RuntimeError(f"{row['camera']}: clock map changed during the experiment")
+
+
+def cache_hashes(cache):
+    hashes = {}
+    for path in sorted(cache.rglob("*")):
+        if path.is_file():
+            with path.open("rb") as stream:
+                hashes[path.relative_to(cache).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return hashes
+
+
+def scaling_events(reference, candidate):
+    left, right = normalized_events(reference), normalized_events(candidate)
+    return dict(exact=left == right, reference_count=len(left), candidate_count=len(right),
+                order_only=left != right and Counter(left) == Counter(right),
+                reference_only=[json.loads(event) for event in (Counter(left) - Counter(right)).elements()],
+                candidate_only=[json.loads(event) for event in (Counter(right) - Counter(left)).elements()])
+
+
+def scaling_winner(series):
+    if len(series) != 2 or any(set(row) != {1, 2, 3, 4} for row in series):
+        return None
+    fastest = min(series[0], key=series[0].get)
+    spread = {n: abs(series[0][n] - series[1][n]) for n in series[0]}
+    if all(min(row[n] - row[fastest] for row in series) > max(spread[n], spread[fastest])
+           for n in spread if n != fastest):
+        return fastest
+    return None
+
+
+def measure_scaling(rows, output, cache):
+    warm_model_caches(rows[:1], output, cache)
+    verify_clocks(rows)
+    initial = cache_hashes(cache)
+    write_json(output / "warm-cache-sha256.json", initial)
+    series = []
+    summary = dict(orders=SCALING_ORDERS, frames_per_camera=SCALING_FRAMES, runs=[],
+                   winner=None, complete=False)
+    summary_path = output / "scaling.json"
+    events = {}
+    for number, order in enumerate(SCALING_ORDERS, 1):
+        timings = {}
+        series.append(timings)
+        for limit in order:
+            name = f"scaling-{number}-n{limit}"
+            folder = output / name
+            entry = dict(series=number, workers=limit, directory=name, completed=False)
+            summary["runs"].append(entry)
+            try:
+                group, events[number, limit] = run_group(
+                    rows, "trt", folder, cache, reid_provider="tensorrt_fp16",
+                    worker_limit=limit, cache_camera=rows[0]["camera"])
+                entry.update(wall_seconds=group["wall_seconds"], group_fps=group["group_fps"])
+            except (OSError, ValueError, RuntimeError, KeyError) as error:
+                entry["error"] = str(error)
+                print(f"{name}: {error}", flush=True)
+            try:
+                current = cache_hashes(cache)
+                entry["cache_changes"] = {key: [initial.get(key), current.get(key)]
+                                          for key in sorted(initial.keys() | current.keys())
+                                          if initial.get(key) != current.get(key)}
+                if entry["cache_changes"]:
+                    raise RuntimeError(f"{name}: warmed cache changed")
+                verify_clocks(rows)
+            except (OSError, RuntimeError) as error:
+                entry["error"] = str(error)
+                if (folder / "group.json").exists():
+                    group = read_json(folder / "group.json")
+                    group.update(completed=False, error=str(error))
+                    write_json(folder / "group.json", group)
+                write_json(summary_path, summary)
+                raise
+            if "error" not in entry:
+                entry["completed"] = True
+                timings[limit] = entry["wall_seconds"]
+            write_json(summary_path, summary)
+    for entry in summary["runs"]:
+        number, limit = entry["series"], entry["workers"]
+        baseline = (number, 1) if limit != 1 else (1, 1)
+        candidate = (number, limit)
+        if candidate in events and baseline in events:
+            entry["baseline_series"] = baseline[0]
+            entry["events"] = {camera: scaling_events(reference, events[candidate][camera])
+                               for camera, reference in events[baseline].items()}
+    summary["complete"] = all(entry["completed"] for entry in summary["runs"])
+    summary["all_events_exact"] = (summary["complete"] and
+                                   all(event["exact"] for entry in summary["runs"] for event in entry["events"].values()))
+    summary["winner"] = scaling_winner(series)
+    summary["repeat_spread_seconds"] = {limit: abs(series[0][limit] - series[1][limit])
+                                        for limit in series[0].keys() & series[1].keys()}
+    write_json(summary_path, summary)
+    if not summary["complete"]:
+        raise RuntimeError("Some scaling groups failed; see scaling.json and per-camera logs")
 
 
 def measure_reid(rows, output, cache):
@@ -377,8 +550,12 @@ def compare_reid_providers(rows, output, cache, *, combined=False):
         write_json(output / "cosine.json", similarities)
 
 
-def run_inside(manifest, output, cache, *, reid=False, reid_fp16=False, combined=False):
+def run_inside(manifest, output, cache, *, reid=False, reid_fp16=False, combined=False, scaling=False):
     rows = load_manifest(manifest)
+    if scaling:
+        if {row["camera"] for row in rows} != set(SCALING_CAMERAS):
+            raise ValueError("Scaling requires CAM_DOOR_01 through CAM_DOOR_04")
+        rows = [dict(row, start=0, end=SCALING_FRAMES - 1) for row in sorted(rows, key=lambda row: row["camera"])]
     if reid or reid_fp16:
         rows = [row for row in rows if row["camera"] in REID_CAMERAS]
         if len(rows) != len(REID_CAMERAS):
@@ -389,12 +566,17 @@ def run_inside(manifest, output, cache, *, reid=False, reid_fp16=False, combined
         clock = json.loads(raw_clock)
         if not Path(row["video"]).is_file() or row["end"] >= clock["end_frame"]:
             raise ValueError(f"{row['camera']}: video missing or interval ends outside the clock map")
+        if row.get("source_sha256", clock["source_sha256"]) != clock["source_sha256"]:
+            raise ValueError(f"{row['camera']}: clock map belongs to a different source")
         hashes.add(clock["source_sha256"])
         row["source_sha256"] = clock["source_sha256"]
         row["clock_sha256"] = hashlib.sha256(raw_clock).hexdigest()
     if len(hashes) != len(rows):
         raise ValueError("The camera clock maps must refer to different video content")
     write_json(output / "inputs.json", rows)
+    if scaling:
+        measure_scaling(rows, output, cache)
+        return
     if reid_fp16 or combined:
         compare_reid_providers(rows, output, cache, combined=combined)
         return
@@ -430,8 +612,32 @@ def run_inside(manifest, output, cache, *, reid=False, reid_fp16=False, combined
                    "all_events_exact": all(result["exact"] for pair in pairs for result in pair["events"].values())})
 
 
-def run_host(manifest, cdi, *, reid=False, reid_fp16=False, combined=False):
-    rows = load_manifest(manifest)
+def scaling_manifest(archive):
+    with tarfile.open(archive) as bundle, bundle.extractfile("result/inputs.json") as stream:
+        reference = {row["camera"]: row["source_sha256"] for row in json.load(stream)}
+    if (set(reference) != set(SCALING_CAMERAS) or len(set(reference.values())) != 4
+            or any(not re.fullmatch(r"[a-f0-9]{64}", str(value)) for value in reference.values())):
+        raise ValueError("Reference archive must identify the four original recordings by hash")
+    jobs = json.loads(subprocess.check_output(
+        ["docker", "compose", "exec", "-T", "web", "python", "manage_web.py", "shell", "-v", "0", "-c",
+         "import json; from web.portal.models import ProcessingJob; print(json.dumps(list("
+         "ProcessingJob.objects.filter(status='succeeded').values_list('pk','upload_id',"
+         "'camera_id_snapshot','archive_sha256')),default=str))"], text=True))
+    rows = []
+    for camera in SCALING_CAMERAS:
+        matches = [(job, upload) for job, upload, label, digest in jobs
+                   if label == camera and digest == reference[camera]]
+        if len(matches) != 1:
+            raise ValueError(f"{camera}: expected one completed portal recording with SHA-256 {reference[camera]}")
+        job, upload = matches[0]
+        rows.append(dict(camera=camera, video=f"/app/uploads/{upload}.mp4", clock=f"/app/state/jobs/{job}/clock.json",
+                         start=0, end=SCALING_FRAMES - 1, scene="first 5000 source frames",
+                         source_sha256=reference[camera]))
+    return rows
+
+
+def run_host(manifest, cdi, *, reid=False, reid_fp16=False, combined=False, scaling=False):
+    rows = scaling_manifest(manifest) if scaling and manifest.suffix != ".json" else load_manifest(manifest)
     cid = subprocess.check_output(["docker", "compose", "ps", "-q", "archive_scheduler"], text=True).strip()
     if not cid or "\n" in cid:
         raise ValueError("Run from the Compose directory with one archive_scheduler running")
@@ -442,6 +648,8 @@ def run_host(manifest, cdi, *, reid=False, reid_fp16=False, combined=False):
     prefix = "a2000-osnet-" if reid_fp16 else "a2000-reid-" if reid else "a2000-tensorrt-four-"
     if combined:
         prefix = "a2000-combined-"
+    if scaling:
+        prefix = "a2000-scaling-"
     out = Path(mkdtemp(prefix=prefix, dir=Path.home()))
     result, cache = out / "result", out / "cache"
     for path in (result, cache):
@@ -470,16 +678,18 @@ def run_host(manifest, cdi, *, reid=False, reid_fp16=False, combined=False):
     monitor = None
     archive = out.with_suffix(".tar.gz")
     try:
-        if reid or reid_fp16 or combined:
+        if reid or reid_fp16 or combined or scaling:
             source = Path(__file__).resolve().parents[1]
             paths = ["core/reid.py", "tools/evaluate_clip.py"]
-            if reid_fp16 or combined:
+            if reid_fp16 or combined or scaling:
                 paths.extend(["core/detector.py", "core/onnx_runtime.py"])
             for name in paths:
                 staged = out / Path(name).name
                 shutil.copyfile(source / name, staged)
                 staged.chmod(0o644)
                 command.extend(["-v", f"{staged}:/app/{name}:ro"])
+                if scaling:
+                    shutil.copyfile(staged, result / staged.name)
         env_file.write_text(subprocess.check_output(
             ["docker", "exec", cid, "python", "-c",
              'import os; from config.settings import Settings; print("\\n".join(f"{key}={os.environ[key]}" '
@@ -506,6 +716,8 @@ def run_host(manifest, cdi, *, reid=False, reid_fp16=False, combined=False):
                 command.append("--reid-fp16")
             if combined:
                 command.append("--combined")
+            if scaling:
+                command.append("--scaling")
             subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, check=True)
     finally:
         if monitor is not None and monitor.poll() is None:
@@ -518,20 +730,22 @@ def run_host(manifest, cdi, *, reid=False, reid_fp16=False, combined=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("manifest", type=Path)
+    parser.add_argument("manifest", type=Path, help="Four-camera JSON manifest or reference A/B .tar.gz for --scaling")
     parser.add_argument("--cdi", action="store_true", help="Use NVIDIA CDI device nvidia.com/gpu=0")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--reid", action="store_true", help="Measure the overhead of ONNX ReID profiling on CUDA")
     mode.add_argument("--reid-fp16", action="store_true", help="Compare OSNet CUDA and TensorRT while YOLO uses TensorRT")
     mode.add_argument("--combined", action="store_true", help="Compare both models on CUDA and TensorRT on four cameras")
+    mode.add_argument("--scaling", action="store_true", help="Compare 1–4 warmed TensorRT workers on identical first 5000 frames")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.inside:
         run_inside(args.manifest, Path("/result"), Path("/cache"), reid=args.reid, reid_fp16=args.reid_fp16,
-                   combined=args.combined)
+                   combined=args.combined, scaling=args.scaling)
     else:
         os.umask(0o077)
-        run_host(args.manifest, args.cdi, reid=args.reid, reid_fp16=args.reid_fp16, combined=args.combined)
+        run_host(args.manifest, args.cdi, reid=args.reid, reid_fp16=args.reid_fp16, combined=args.combined,
+                 scaling=args.scaling)
 
 
 if __name__ == "__main__":
