@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import tempfile
 import time
@@ -42,12 +43,13 @@ class ArchiveWorkerTests(unittest.TestCase):
                                 bus='BUS', camera='CAM', threads=1, profile='test2', backend='onnx',
                                 inference_backend='cuda', video_decode_backend='nvdec', stage='count',
                                 archive_sha256='a' * 64, archive_day=None)
-                    with patch.dict('os.environ', ARCHIVE_TENSORRT_CACHE_ROOT=str(shared)), \
+                    with patch('tools.archive_worker.os', wraps=os) as worker_os, \
                             patch('config.settings.Settings.from_env', return_value=defaults), \
                             patch('core.camera_clock.ClockMap.load', return_value=clock), \
                             patch('tools.archive_worker.confirmed_day', return_value=None), \
                             patch('tools.archive_worker.deliver_completed', return_value=True), \
                             patch('core.service.run', side_effect=count):
+                        worker_os.getenv.return_value = str(shared)
                         execute(spec)
                     self.assertEqual(protocol.read(attempt / 'result.json')['outcome'], 'succeeded')
                     self.assertEqual(protocol.read(attempt / 'engines.json'), dict(
