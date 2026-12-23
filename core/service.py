@@ -16,6 +16,7 @@ import cv2
 import psycopg2
 
 from core.camera_clock import ClockMap, write_json_atomic
+from core.archive_profile import direct
 from core.counter_engine import PassengerCounterEngine
 from core.detector import PersonDetector
 from core.preview_player import PreviewPlayer
@@ -152,8 +153,12 @@ def synchronize(store, db):
 
 def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None, onnx_cache_root=None,
-        onnx_cache_guard=None, on_first_frame=None):
+        onnx_cache_guard=None, on_first_frame=None, profile=None):
     cfg.validate()
+    measure = profile.call if profile else direct
+    if profile:
+        profile.count_started = time.perf_counter_ns()
+        profile.details['resume_count'] = 0
     if detection_only and not preview:
         raise ValueError("Detection-only mode is available only in the preview module")
     if max_frames is not None and max_frames <= 0:
@@ -171,7 +176,8 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
     if cfg.TIME_SOURCE == "camera":
         if not cfg.CLOCK_MAP_PATH:
             raise ValueError("Build camera time first with tools.build_clock_map and supply --clock-map")
-        clock_map = ClockMap.load(cfg.path(cfg.CLOCK_MAP_PATH), cfg)
+        clock_map = measure('clock_validate', ClockMap.load, cfg.path(cfg.CLOCK_MAP_PATH), cfg,
+                            **({'profile': profile} if profile else {}))
     options = {}
     audit_yolo = False
     if cfg.REID_TENSORRT_FP16:
@@ -191,14 +197,18 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 yolo_cache = Path(onnx_cache_root) / "yolo"
                 yolo_cache.mkdir(parents=True, exist_ok=True)
                 options["yolo_cache"] = yolo_cache
-    detector = PersonDetector(cfg, detection_only=detection_only, **options)
+    detector = measure('model_load', PersonDetector, cfg, detection_only=detection_only, **options)
+    if profile:
+        detector.archive_profile = profile
+        if detector.reid is not None and detector.reid.session is not None:
+            profile.reid = detector.reid.enable_onnx_profile()
     if cfg.REID_TENSORRT_FP16:
         write_json_atomic(audit_dir / "reid-audit.json", detector.reid.onnx_audit)
     if not detection_only and cfg.STAFF_MODE == "disabled":
         log.warning("STAFF_MODE=disabled: staff are counted as passengers until the vest model is configured")
     if not detection_only and cfg.CHILD_MODE == "model":
         log.warning("Experimental child filter enabled: visual age is approximate; unknown passengers count")
-    engine = None if detection_only else PassengerCounterEngine(cfg)
+    engine = None if detection_only else measure('counter_setup', PassengerCounterEngine, cfg)
     store = db = reader = writer = None
     stop = Event()
     previous_handlers = {}
@@ -221,15 +231,15 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
     try:
         start = parse_start(cfg.VIDEO_START) if cfg.TIME_SOURCE == "pts" else None
         if not preview:
-            source_key = configuration_key(cfg)
-            store = LocalStore(cfg.path(cfg.STATE_PATH))
+            source_key = measure('configuration_key', configuration_key, cfg)
+            store = measure('checkpoint_lookup', LocalStore, cfg.path(cfg.STATE_PATH))
             db = DatabaseClient(cfg.DB_HOST, cfg.DB_PORT, cfg.DB_NAME, cfg.DB_USER, cfg.DB_PASS, cfg.DB_SSLMODE)
-            saved = store.load()
+            saved = measure('checkpoint_lookup', store.load)
             if saved and saved["source_key"] != source_key:
                 raise ValueError("Configuration/source changed; use a separate STATE_PATH or restore the matching configuration")
             # Without local state, check the remote checkpoint before counting anything.
             try:
-                remote = db.load_checkpoint(source_key)
+                remote = measure('checkpoint_lookup', db.load_checkpoint, source_key)
             except TRANSIENT_DB_ERRORS:
                 if saved is None:
                     raise
@@ -238,17 +248,19 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
             if remote and (saved is None or remote["revision"] > saved["revision"]):
                 if store.pending_count():
                     raise RuntimeError("Remote checkpoint is newer than local state with pending events; restore a consistent backup")
-                store.save(source_key, remote["payload"], revision=remote["revision"])
-                saved = store.load()
+                measure('store_save', store.save, source_key, remote["payload"], revision=remote["revision"])
+                saved = measure('checkpoint_lookup', store.load)
             ready_to_sync = True
             if saved:
                 if cfg.REID_TENSORRT_FP16:
                     prior_processed = saved["payload"]["processed_source_frames"]
-                record_totals.restore(saved['payload'], cfg, clock_map)
-                engine = PassengerCounterEngine(cfg, saved["payload"]["engine"])
+                measure('restore', record_totals.restore, saved['payload'], cfg, clock_map)
+                engine = measure('restore', PassengerCounterEngine, cfg, saved["payload"]["engine"])
                 next_frame = saved["payload"]["next_frame"] if kind == "file" else 0
+                if profile:
+                    profile.details['resume_count'] = saved["payload"].get("processed_source_frames", next_frame)
                 if saved["payload"].get("completed"):
-                    synchronize(store, db)
+                    measure('synchronize', synchronize, store, db)
                     if on_progress:
                         on_progress(dict(processed_frame=next_frame, total_frames=next_frame,
                                          counted_in=record_totals.incoming, counted_out=record_totals.outgoing,
@@ -275,6 +287,9 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 log.info("Restored checkpoint revision %s; queued events %s", saved["revision"], store.pending_count())
         resume_at = max(0, next_frame - cfg.REPLAY_FRAMES) if kind == "file" and not preview else next_frame
         reader = VideoSource(cfg, start=start, resume_frame=resume_at, stop=stop, clock_map=clock_map)
+        if profile:
+            reader.archive_profile = profile
+            profile.switch('count')
         last_sync = -float("inf")
         last_checkpoint = -float("inf")
         loop_started = time.monotonic()
@@ -295,13 +310,14 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                     frame_times.clear()
                     log.info("Preview seek to frame %s; preview counts and tracking reset", segment_start)
             frame_started = time.perf_counter()
+            frame_ns = time.perf_counter_ns() if profile else None
             if store is not None and time.monotonic() - last_sync >= cfg.SYNC_INTERVAL_SEC:
                 try:
-                    synchronize(store, db)
+                    measure('synchronize', synchronize, store, db)
                 except TRANSIENT_DB_ERRORS:
                     log.warning("PostgreSQL unavailable; durable queued events: %s", store.pending_count())
                 last_sync = time.monotonic()
-            packet = reader.read()
+            packet = measure('reader_read', reader.read) if profile else reader.read()
             if packet is None:
                 if reader.eof:
                     if preview and engine:
@@ -333,17 +349,27 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 detector.reset()
                 if engine and not warmup and (preview or packet.time_discontinuity):
                     reset_events = engine.reset_tracking()
-            detections = detector.detect(packet.image)
+            detections = measure('detector', detector.detect, packet.image) if profile else detector.detect(packet.image)
             if audit_yolo:
                 write_json_atomic(audit_dir / "yolo-audit.json", detector.tensorrt_audit())
                 if onnx_cache_guard:
-                    onnx_cache_guard()
+                    measure('cache_verify', onnx_cache_guard)
                 audit_yolo = False
             if warmup:
+                if profile:
+                    profile.frame(packet.index, None, frame_ns)
                 continue
-            events = reset_events + (engine.update(packet.image, detections, packet.timestamp,
-                                     child_observations=getattr(detector, 'child_observations', ())) if engine else [])
+            children = getattr(detector, 'child_observations', ())
+            if engine and profile:
+                events = reset_events + measure('engine_update', engine.update, packet.image, detections, packet.timestamp,
+                                                child_observations=children)
+            else:
+                events = reset_events + (engine.update(packet.image, detections, packet.timestamp,
+                                                        child_observations=children) if engine else [])
             record_totals.add(events)
+            if profile and processed in (0, 999):
+                milestone = 'first_frame_ns' if processed == 0 else 'first_1000_frames_ns'
+                profile.details[milestone] = time.perf_counter_ns() - profile.count_started
             if on_first_frame is not None and processed == 0:
                 on_first_frame(packet.index)
             next_frame = packet.index + 1
@@ -352,8 +378,8 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 buffered_events.extend(events)
             if store and (time.monotonic() - last_checkpoint >= cfg.CHECKPOINT_INTERVAL_SEC or len(buffered_events) >= 500):
                 counters = {"processed_source_frames": prior_processed + processed + 1} if cfg.REID_TENSORRT_FP16 else {}
-                store.save(source_key, {"bus_id": cfg.BUS_ID, "camera_id": cfg.CAMERA_ID,
-                                        "engine": engine.snapshot(), "next_frame": next_frame,
+                measure('store_save', store.save, source_key, {"bus_id": cfg.BUS_ID, "camera_id": cfg.CAMERA_ID,
+                                        "engine": measure('snapshot', engine.snapshot), "next_frame": next_frame,
                                         "completed": False, "last_media_seconds": last_media_seconds,
                                         "record_totals": record_totals.snapshot(), **counters}, buffered_events)
                 buffered_events.clear()
@@ -382,6 +408,9 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
             if player and player.poll():
                 stop.set()
             processed += 1
+            if profile:
+                scene = detector.frame_profile or (None, None)
+                profile.frame(packet.index, profile.details['resume_count'] + processed - 1, frame_ns, *scene)
             if on_progress and time.monotonic() - last_progress >= 5:
                 on_progress(dict(processed_frame=next_frame, total_frames=reader.total_frames,
                                  counted_in=record_totals.incoming, counted_out=record_totals.outgoing,
@@ -395,16 +424,18 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                          packet.timestamp.isoformat(), cfg.TIME_SOURCE)
             if max_frames is not None and processed >= max_frames:
                 break
+        if profile:
+            profile.switch('finalize')
         if engine:
             engine.observe_children(getattr(detector, 'finish_children', lambda: [])())
         if store:
             if onnx_cache_guard and not audit_yolo:
-                onnx_cache_guard()
-            unresolved = engine.finish() if completed else []
+                measure('cache_verify', onnx_cache_guard)
+            unresolved = measure('finalize', engine.finish) if completed else []
             record_totals.add(unresolved)
             counters = {"processed_source_frames": prior_processed + processed} if cfg.REID_TENSORRT_FP16 else {}
-            store.save(source_key, {"bus_id": cfg.BUS_ID, "camera_id": cfg.CAMERA_ID,
-                                    "engine": engine.snapshot(), "next_frame": next_frame,
+            measure('store_save', store.save, source_key, {"bus_id": cfg.BUS_ID, "camera_id": cfg.CAMERA_ID,
+                                    "engine": measure('snapshot', engine.snapshot), "next_frame": next_frame,
                                     "completed": completed, "last_media_seconds": last_media_seconds,
                                     "record_totals": record_totals.snapshot(), **counters}, buffered_events + unresolved)
         elif preview and engine:
@@ -424,16 +455,16 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         # Never persist mutated in-memory state here: an earlier failed local commit
         # must leave the last consistent checkpoint + events intact.
         try:
-            getattr(detector, 'close', lambda: None)()
+            measure('cleanup', getattr(detector, 'close', lambda: None))
             if reader:
-                reader.close()
+                measure('cleanup', reader.close)
             if writer:
                 writer.close()
             if show:
                 cv2.destroyAllWindows()
             if store and db and ready_to_sync:
                 try:
-                    synchronize(store, db)
+                    measure('synchronize', synchronize, store, db)
                 except TRANSIENT_DB_ERRORS:
                     log.warning("Shutdown with %s durable queued events; replay on next start", store.pending_count())
         finally:

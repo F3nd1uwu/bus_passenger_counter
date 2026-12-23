@@ -63,6 +63,11 @@ def prepare(live, staged, *, fresh=False):
     env = env[:match.start()] + 'COMPOSE_FILE=' + ':'.join(layers) + env[match.end():]
     updates = dict(ARCHIVE_RELEASE_COMMIT=release, ARCHIVE_WEB_IMAGE=f'bus-passenger-counter-web:{release[:12]}',
                    ARCHIVE_TENSORRT_IMAGE=f'bus-passenger-counter-archive:{release[:12]}-trt')
+    profiling = os.environ.get('ARCHIVE_PROFILE')
+    if profiling is not None:
+        if profiling not in ('0', '1'):
+            raise ValueError('Use ARCHIVE_PROFILE=0 or ARCHIVE_PROFILE=1 to configure profiling')
+        updates['ARCHIVE_PROFILE'] = profiling
     if fresh:
         reset_id = datetime.now(timezone.utc).strftime('bus-counter-reset-%Y%m%dT%H%M%S%fZ').lower()
         updates.update(ARCHIVE_RESET_ID=reset_id, ARCHIVE_TENSORRT_MAX_WORKERS='3', ARCHIVE_THREADS_PER_WORKER='1',
@@ -79,6 +84,8 @@ def prepare(live, staged, *, fresh=False):
     try:
         new = compose_config(staged)
         check_config(old, new, reset_id if fresh else None)
+        if profiling is not None and new['services']['archive_scheduler']['environment'].get('ARCHIVE_PROFILE') != profiling:
+            raise ValueError('The Compose override did not apply ARCHIVE_PROFILE')
     except BaseException:
         if previous is None:
             env_path.unlink()

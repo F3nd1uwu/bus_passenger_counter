@@ -79,6 +79,7 @@ class VideoSource:
         self.pending_time_cut = False
         self.last_read_index = None
         self.last_video_seconds = -1.0
+        self.archive_profile = None
 
     def _open(self):
         self.cap = open_capture(self.source, self.cfg.VIDEO_DECODE_BACKEND)
@@ -131,7 +132,10 @@ class VideoSource:
         if self.eof:
             return None
         if self.cap is None:
-            self._open()
+            if self.archive_profile:
+                self.archive_profile.call('video_open_and_seek', self._open)
+            else:
+                self._open()
         while self.index % self.cfg.FRAME_STRIDE and (not self.total_frames or self.index < self.total_frames):
             if not self.cap.grab():
                 if self.total_frames and self.index < self.total_frames - 2:

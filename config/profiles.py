@@ -1,10 +1,18 @@
 """Explicit camera-specific vision presets; database/source settings stay local."""
 from dataclasses import replace
 import json
+import os
 
 from config.settings import ROOT
 
 PROFILE_NAMES = ("test2",)
+
+
+def archive_vision_profile():
+    legacy = os.environ.get('ARCHIVE_PROFILE', '0')
+    return os.environ.get('ARCHIVE_VISION_PROFILE') or (legacy if legacy in PROFILE_NAMES else 'test2')
+
+
 VISION_FIELDS = {
     "MODEL_PATH", "REID_MODEL_PATH", "VEST_MODEL_PATH", "STAFF_MODE", "VEST_THRESHOLD",
     "STAFF_DECISION_DELAY_SEC", "VEST_CONFIRM_FRAMES", "CONFIDENCE", "IMAGE_SIZE",

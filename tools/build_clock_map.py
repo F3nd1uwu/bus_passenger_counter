@@ -14,6 +14,7 @@ import time
 import cv2
 
 from config.settings import Settings
+from core.archive_profile import direct
 from core.camera_clock import ClockMap, ClockRecognizer, DATE_PATTERN, parse_clock, sha256, write_json_atomic
 from core.video_source import open_capture
 from core.video_source import source_kind
@@ -136,7 +137,7 @@ def media_clock_segments(anchors, *, interval=5.):
     return segments, estimated, len(readable)
 
 
-def scan_crops(source, ranges, end, fps, roi, backend="opencv"):
+def scan_crops(source, ranges, end, fps, roi, backend="opencv", profile=None):
     """Decode from frame zero: random MP4 seeks can return a different image.
 
     Only the tiny clock ROI is retained. Presentation-time fallback matches the
@@ -151,12 +152,15 @@ def scan_crops(source, ranges, end, fps, roi, backend="opencv"):
             merged.append((start, finish))
     if not merged:
         return
-    cap = open_capture(source, backend)
+    measure = profile.call if profile else direct
+    cap = measure('clock_open', open_capture, source, backend)
     previous, position = -1., 0
     try:
         for index in range(merged[-1][1] + 1):
-            if not cap.grab():
+            if not (measure('clock_decode', cap.grab) if profile else cap.grab()):
                 raise RuntimeError(f'Clock scan decoding failed at frame {index}')
+            if profile:
+                profile.clock_frame(index)
             pts = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
             if not math.isfinite(pts) or pts < 0 or (index and (pts <= 0 or pts <= previous)):
                 pts = max(index / fps, previous + 1 / fps)
@@ -167,7 +171,7 @@ def scan_crops(source, ranges, end, fps, roi, backend="opencv"):
                 break
             if index < merged[position][0]:
                 continue
-            ok, image = cap.retrieve()
+            ok, image = measure('clock_download', cap.retrieve)
             if not ok:
                 raise RuntimeError(f'Cannot retrieve camera clock frame {index}')
             height, width = image.shape[:2]
@@ -178,25 +182,33 @@ def scan_crops(source, ranges, end, fps, roi, backend="opencv"):
         cap.release()
 
 
-def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=False):
+def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=False, profile=None):
     source_kind(cfg.VIDEO_SOURCE, cfg.SOURCE_KIND)
     if not 0.25 <= interval <= 10:
         raise ValueError('Clock sampling interval must be 0.25..10 seconds')
-    builder_hash = sha256(Path(__file__))
+    measure = profile.call if profile else direct
+
+    def digest(path):
+        return measure('clock_sha256', sha256, path)
+
+    def write(path, data):
+        measure('clock_map_write' if path == output else 'clock_cache_write', write_json_atomic, path, data)
+
+    builder_hash = digest(Path(__file__))
     source = cfg.path(cfg.VIDEO_SOURCE)
     if not source.is_file() or Path(output).resolve() == source.resolve():
         raise ValueError('Expected a local video and a separate map output')
-    recognizer = ClockRecognizer(cfg.path(cfg.CLOCK_MODEL_PATH), tuple(map(float, cfg.CLOCK_ROI.split(','))),
+    recognizer = measure('clock_model_load', ClockRecognizer, cfg.path(cfg.CLOCK_MODEL_PATH), tuple(map(float, cfg.CLOCK_ROI.split(','))),
                                  min(2, cfg.CPU_THREADS))
     backend = cfg.VIDEO_DECODE_BACKEND
-    cap = open_capture(source, backend)
+    cap = measure('clock_open', open_capture, source, backend)
     try:
         fps, total = cap.get(cv2.CAP_PROP_FPS), int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
     finally:
         cap.release()
     cache_path = Path(output).with_suffix(".observations.json")
     cache_key = dict(decoder='sequential_v2' if backend == 'opencv' else 'nvdec_sequential_v1',
-                     source_sha256=sha256(source), model_sha256=sha256(cfg.path(cfg.CLOCK_MODEL_PATH)),
+                     source_sha256=digest(source), model_sha256=digest(cfg.path(cfg.CLOCK_MODEL_PATH)),
                      roi=cfg.CLOCK_ROI, timezone=cfg.TIMEZONE, confidence=cfg.CLOCK_MIN_CONFIDENCE, end_frame=end_frame)
     observations = {}
     if cache_path.is_file():
@@ -218,6 +230,8 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
                     row['timestamp'] = row['offset'] = None
                 observations[row['frame']] = row
             log.info("Reusing %s verified-source OCR observations", len(observations))
+            if profile:
+                profile.counts['clock_cached_observations'] += len(observations)
     started = time.monotonic()
     crop_db = None
     crop_path = Path(output).with_suffix(".clock-crops.sqlite3")
@@ -235,7 +249,7 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
 
         def recognize(index, pts, crop):
             nonlocal first_stamp
-            text, score = recognizer.read_crop(crop)
+            text, score = measure('clock_ocr', recognizer.read_crop, crop)
             raw_text, time_text, inferred_date = text, None, False
             try:
                 if score < cfg.CLOCK_MIN_CONFIDENCE:
@@ -248,7 +262,9 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
             except ValueError:
                 stamp = None
                 if first_stamp is not None:
-                    time_text, time_score = recognizer.read_crop(crop[:, round(crop.shape[1] * .61):])
+                    time_text, time_score = measure('clock_ocr', recognizer.read_crop, crop[:, round(crop.shape[1] * .61):])
+                    if profile:
+                        profile.counts['clock_fallback_reads'] += 1
                     try:
                         if time_score < cfg.CLOCK_MIN_CONFIDENCE:
                             raise ValueError('Low time-only OCR confidence')
@@ -265,6 +281,10 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
                        offset=stamp - pts if stamp is not None else None,
                        text=text, confidence=score, read_frame=index, raw_text=raw_text, time_text=time_text, date_inferred=inferred_date)
             observations[index] = row
+            if profile:
+                profile.counts['clock_frames_recognized'] += 1
+                profile.counts['clock_frames_accepted'] += stamp is not None
+                profile.maybe_flush()
             return row
 
         def probe(index, *, strict=True):
@@ -287,7 +307,8 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
                     missing_crops = sorted({frame for lo,hi in fine_ranges
                                             for frame in range(max(0,lo), min(end-1,hi)+1) if frame not in cached_frames})
                     count = 0
-                    for frame, pts, crop in scan_crops(source, [(i,i) for i in missing_crops], end, fps, roi, backend):
+                    for frame, pts, crop in scan_crops(source, [(i,i) for i in missing_crops], end, fps, roi, backend,
+                                                       **({'profile': profile} if profile else {})):
                         if frame in cached_frames:
                             continue
                         packed = cv2.imencode('.png', crop, [cv2.IMWRITE_PNG_COMPRESSION, 1])[1].tobytes()
@@ -314,35 +335,37 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
         missing_indices = [index for index in indices if index not in observations or
                            (observations[index]['timestamp'] is None and observations[index].get('time_text') is None)]
         if missing_indices:
-            for number, (index, pts, crop) in enumerate(scan_crops(source, [(i,i) for i in missing_indices], end, fps, roi, backend)):
+            for number, (index, pts, crop) in enumerate(scan_crops(
+                    source, [(i,i) for i in missing_indices], end, fps, roi, backend,
+                    **({'profile': profile} if profile else {}))):
                 recognize(index, pts, crop)
                 if number % 100 == 0:
                     log.info('Sequential clock scan: %s/%s samples, frame %s', number + 1, len(missing_indices), index)
                     cache_path.parent.mkdir(parents=True, exist_ok=True)
-                    write_json_atomic(cache_path, dict(key=cache_key, observations=list(observations.values())))
+                    write(cache_path, dict(key=cache_key, observations=list(observations.values())))
         anchors = []
         for number, index in enumerate(indices):
             anchors.append(probe(index, strict=False))
             if number % 100 == 0:
                 cache_path.parent.mkdir(parents=True, exist_ok=True)
-                write_json_atomic(cache_path, dict(key=cache_key, observations=list(observations.values())))
+                write(cache_path, dict(key=cache_key, observations=list(observations.values())))
                 log.info('Clock scan: %s/%s samples, frame %s', number + 1, len(indices), index)
         cache_path.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(cache_path, dict(key=cache_key, observations=list(observations.values())))
+        write(cache_path, dict(key=cache_key, observations=list(observations.values())))
         if allow_media_fallback:
-            segments, estimated, verified = media_clock_segments(anchors, interval=interval)
+            segments, estimated, verified = measure('clock_segment_fit', media_clock_segments, anchors, interval=interval)
             payload = dict(format='camera_clock_map_v1', clock_policy=MEDIA_CLOCK_POLICY,
-                           builder_sha256=builder_hash, source_sha256=sha256(source),
-                           model_sha256=sha256(cfg.path(cfg.CLOCK_MODEL_PATH)), timezone=cfg.TIMEZONE,
+                           builder_sha256=builder_hash, source_sha256=digest(source),
+                           model_sha256=digest(cfg.path(cfg.CLOCK_MODEL_PATH)), timezone=cfg.TIMEZONE,
                            roi=list(map(float, cfg.CLOCK_ROI.split(','))), fps=fps, total_frames=total,
                            end_frame=end, excluded_tail_frames=total - end, sample_interval_seconds=interval,
                            decode_backend=backend,
                            uncertainty_seconds=None, estimated_time_ranges=estimated,
                            bounded_camera_error=False, verified_anchor_count=verified, segments=segments,
                            observations=sorted(observations.values(), key=lambda row: row['frame']))
-            ClockMap(payload)
+            measure('clock_build_validate', ClockMap, payload)
             Path(output).parent.mkdir(parents=True, exist_ok=True)
-            write_json_atomic(output, payload)
+            write(output, payload)
             log.info('Saved media-fallback clock map: %s calibrations, %s verified anchors, %s estimated ranges, %.1fs; no frames excluded',
                      len(segments), verified, len(estimated), time.monotonic() - started)
             succeeded = True
@@ -551,7 +574,7 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
         ClockMap(payload, allow_unreviewed=True)
         output = Path(output)
         output.parent.mkdir(parents=True, exist_ok=True)
-        write_json_atomic(output, payload)
+        write(output, payload)
         log.info('Saved clock map: %s segments, %s observations, %.1fs; %s transitions need visual review', len(segments), len(observations), time.monotonic() - started, sum('excluded_transition_start' in s or s.get('evidence_review_required',False) for s in segments))
         succeeded = True
         return payload
@@ -563,7 +586,7 @@ def build(cfg, output, *, interval=5.0, end_frame=None, allow_media_fallback=Fal
             crop_path.unlink()
         if observations:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
-            write_json_atomic(cache_path, dict(key=cache_key, observations=list(observations.values())))
+            write(cache_path, dict(key=cache_key, observations=list(observations.values())))
 
 
 def main():

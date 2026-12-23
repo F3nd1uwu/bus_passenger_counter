@@ -12,6 +12,7 @@ from threading import Event, Thread
 import time
 from zoneinfo import ZoneInfo
 
+from core.archive_profile import ArchiveProfile, direct
 from tools import archive_protocol as protocol
 from tools.archive_engines import EngineCacheError, copy_for_attempt, verify_attempt
 from tools.archive_resources import ProcessLock
@@ -45,18 +46,22 @@ def freeze_recipe(cfg, path):
         protocol.write(path, values)
 
 
-def prepare_clock(cfg, output, library):
+def prepare_clock(cfg, output, library, *, profile=None):
     from core.camera_clock import ClockMap, sha256
     from tools.build_clock_map import build
+    measure = profile.call if profile else direct
+    extra = {'profile': profile} if profile else {}
+
     def build_current():
         try:
-            build(cfg, output, allow_media_fallback=True)
+            if profile:
+                profile.details['clock_source'] = 'built'
+            measure('clock_build', build, cfg, output, allow_media_fallback=True, **extra)
         except (ValueError, RuntimeError) as error:
             logging.exception('Camera clock preparation rejected: %s', error)
             raise ReviewRequired('Не удалось подтвердить начальное время записи. Нужна проверка часов камеры.') from error
 
-    if not output.exists():
-        digest = sha256(cfg.path(cfg.VIDEO_SOURCE))
+    def restore_library(digest):
         candidates = list(Path(library).glob('*.clock.json')) if library else []
         for candidate in candidates:
             metadata = protocol.read(candidate)
@@ -66,13 +71,23 @@ def prepare_clock(cfg, output, library):
             try:
                 clock = ClockMap.load(candidate, cfg)
                 protocol.write(output, clock.payload)
-                break
+                return True
             except ValueError:
                 continue
-        if not output.exists():
+        return False
+
+    if output.exists():
+        if profile:
+            profile.details['clock_source'] = 'existing_job'
+    else:
+        digest = measure('source_sha256', sha256, cfg.path(cfg.VIDEO_SOURCE))
+        if measure('clock_library', restore_library, digest):
+            if profile:
+                profile.details['clock_source'] = 'library'
+        else:
             build_current()
     try:
-        clock = ClockMap.load(output, cfg)
+        clock = measure('clock_validate', ClockMap.load, output, cfg, **extra)
         if clock.payload.get('decode_backend', 'opencv') != cfg.VIDEO_DECODE_BACKEND:
             raise ReviewRequired('Карта времени создана другим декодером. Требуется исходная конфигурация.')
         return clock
@@ -87,7 +102,7 @@ def prepare_clock(cfg, output, library):
             logging.info('Rebuilding unstarted job clock with media fallback; previous map saved as %s', backup.name)
             build_current()
             try:
-                return ClockMap.load(output, cfg)
+                return measure('clock_validate', ClockMap.load, output, cfg, **extra)
             except ValueError as rebuilt_error:
                 logging.exception('Rebuilt camera clock map rejected: %s', rebuilt_error)
                 raise ReviewRequired('Новая карта времени требует проверки.') from rebuilt_error
@@ -147,6 +162,12 @@ def execute(spec):
     previous = {}
     timings = {}
     shared_cache = None
+    profile = ArchiveProfile(attempt / 'profile-windows.jsonl') if spec.get('profiling') else None
+    measure = profile.call if profile else direct
+    profile_extra = {'profile': profile} if profile else {}
+    if profile:
+        profile.details['queue_wait_ns'] = spec['queue_wait_ns']
+        profile.details['spawn_to_worker_ns'] = max(0, profile.started - spec['spawn_ns'])
 
     def mark(**values):
         timings.update(values)
@@ -193,7 +214,10 @@ def execute(spec):
         if stage == 'count':
             from core.camera_clock import ClockMap
             try:
-                clock = ClockMap.load(root / 'clock.json', cfg)
+                if profile:
+                    profile.switch('count_setup')
+                    profile.details['clock_source'] = 'prepared_stage'
+                clock = measure('clock_validate', ClockMap.load, root / 'clock.json', cfg, **profile_extra)
                 if (clock.payload.get('decode_backend', 'opencv') != cfg.VIDEO_DECODE_BACKEND
                         or clock.payload['source_sha256'] != spec['archive_sha256']
                         or confirmed_day(clock, cfg.TIMEZONE) != spec['archive_day']):
@@ -202,16 +226,22 @@ def execute(spec):
                 raise ReviewRequired('Файл или подтверждённая карта времени изменились.') from exception
         else:
             if stage is None:
-                freeze_recipe(cfg, root / 'recipe.json')
+                measure('recipe', freeze_recipe, cfg, root / 'recipe.json')
             publish(phase='clock')
+            if profile:
+                profile.switch('clock')
             started = time.monotonic()
             mark(clock_started_at=time.time())
             try:
-                clock = prepare_clock(cfg, root / 'clock.json', spec.get('clock_library'))
+                clock = measure('clock_prepare', prepare_clock, cfg, root / 'clock.json', spec.get('clock_library'),
+                                **profile_extra)
             finally:
                 mark(clock_seconds=time.monotonic() - started, clock_finished_at=time.time())
                 if cfg.REID_TENSORRT_FP16:
                     archive_details['clock_seconds'] = timings['clock_seconds']
+        if profile:
+            profile.details.update(clock_media_fallback=clock.payload.get('clock_policy') == 'camera_with_media_fallback_v1',
+                                   clock_estimated_ranges=len(clock.payload.get('estimated_time_ranges', [])))
         if ('expected_source_sha256' in spec and clock.payload['source_sha256'] != spec['expected_source_sha256']
                 or 'expected_frames' in spec and clock.end_frame != spec['expected_frames']):
             raise ReviewRequired('Исходник или длина карты не совпадают с манифестом замера.')
@@ -223,7 +253,9 @@ def execute(spec):
             outcome, error = 'clock_ready', ''
             return
         if stage == 'count':
-            freeze_recipe(cfg, root / 'recipe.json')
+            measure('recipe', freeze_recipe, cfg, root / 'recipe.json')
+        elif profile:
+            profile.switch('count_setup')
         publish(phase='processing', total_frames=clock.end_frame,
                 clock_note=('Время камеры восстанавливается по времени видео между читаемыми отметками. На склейках возможна погрешность.'
                             if clock.payload.get('clock_policy') == 'camera_with_media_fallback_v1' else ''))
@@ -235,7 +267,7 @@ def execute(spec):
         def first_frame(index):
             mark(first_frame_at=time.time(), first_frame_index=index)
 
-        options = {"on_first_frame": first_frame}
+        options = dict(on_first_frame=first_frame, **profile_extra)
         if cfg.REID_TENSORRT_FP16:
             options.update(onnx_audit_dir=attempt, onnx_cache_root=root / "tensorrt")
         cache_root = os.getenv('ARCHIVE_TENSORRT_CACHE_ROOT')
@@ -244,7 +276,7 @@ def execute(spec):
             if shared_cache.exists():
                 shutil.rmtree(shared_cache)
             mark(cache_copy_started_at=time.time())
-            warm, before = copy_for_attempt(Path(cache_root), cfg, shared_cache)
+            warm, before = measure('cache_copy_verify', copy_for_attempt, Path(cache_root), cfg, shared_cache)
             mark(cache_copy_finished_at=time.time())
             evidence = {'generation': warm, 'verified_after_load': False, 'verified_after_count': False}
             protocol.write(attempt / 'engines.json', evidence)
@@ -265,14 +297,16 @@ def execute(spec):
             if cfg.REID_TENSORRT_FP16:
                 archive_details['count_seconds'] = time.monotonic() - started
         if shared_cache is not None:
-            verify_attempt(shared_cache, before)
+            measure('cache_verify', verify_attempt, shared_cache, before)
             evidence['verified_after_count'] = True
             protocol.write(attempt / 'engines.json', evidence)
         if lease_lost.is_set():
             raise InterruptedError
         publish(phase='syncing')
+        if profile:
+            profile.switch('delivery')
         started = time.monotonic()
-        if not deliver_completed(cfg):
+        if not measure('delivery', deliver_completed, cfg):
             raise InterruptedError
         mark(delivered_at=time.time(), delivery_seconds=time.monotonic() - started)
         if cfg.REID_TENSORRT_FP16:
@@ -298,6 +332,11 @@ def execute(spec):
         stop.set()
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+        if profile:
+            try:
+                protocol.write(attempt / 'profile.json', profile.finish())
+            except (OSError, ValueError):
+                logging.exception('Archive profile final write failed')
         protocol.write(attempt / 'result.json', dict(token=token, outcome=outcome, error=error, **archive_details))
         if lock:
             try:

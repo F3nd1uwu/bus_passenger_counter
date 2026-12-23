@@ -17,6 +17,7 @@ class Command(BaseCommand):
         mode = parser.add_mutually_exclusive_group()
         mode.add_argument('--ready', action='store_true', help='Require three READY uploads with jobs waiting for dispatch')
         mode.add_argument('--status', action='store_true', help='Print current progress')
+        mode.add_argument('--require-profile', action='store_true', help='Require complete profiling data in the archive')
 
     def handle(self, *args, **options):
         queryset = ProcessingJob.objects.select_related('upload').order_by('pk')
@@ -38,10 +39,14 @@ class Command(BaseCommand):
         from database.db_client import DatabaseClient
         cfg = Settings.from_env()
         db = DatabaseClient(cfg.DB_HOST, cfg.DB_PORT, cfg.DB_NAME, cfg.DB_USER, cfg.DB_PASS, cfg.DB_SSLMODE)
+        diagnostics = []
         try:
-            complete = write_batch(sys.stdout.buffer, jobs, state, db, os.environ.get('ARCHIVE_RELEASE_COMMIT', ''))
+            complete = write_batch(sys.stdout.buffer, jobs, state, db, os.environ.get('ARCHIVE_RELEASE_COMMIT', ''),
+                                   require_profile=options['require_profile'], profile_diagnostics=diagnostics)
         finally:
             db.close()
+        for issue in diagnostics:
+            self.stderr.write(issue)
         if not complete:
             raise CommandError('Archive written with diagnostics. See summary.json and jobs.json.')
         self.stderr.write('Archive complete.')

@@ -1,6 +1,6 @@
 {
   "format": "server_distribution_v1",
-  "source_commit": "1b11564bf7dd1f6163b48fae838d8650c0c2cf42",
+  "source_commit": "d46c51f5de7ab382e1f37cd092388aeaae53eef6",
   "source_branch": "diploma",
   "deployment_branch": "server",
   "source_repository": "https://github.com/F3nd1uwu/bus_passenger_counter",
@@ -68,8 +68,8 @@
       "bytes": 15852
     },
     "SERVER_GPU_SETUP.md": {
-      "sha256": "d4bd321c0cc2c41deee88b6bd298ce937148469ab12598bfdf11a8118fcef496",
-      "bytes": 16404
+      "sha256": "963cb7a1efcfbbfe94c0625296ea84d7b6a929df5bcb7a185e3518d40c61802f",
+      "bytes": 24480
     },
     "THIRD_PARTY_NOTICES.md": {
       "sha256": "4c049c0c1e61181958f2923e5a3fe7b4a4e8e70384f81a30c78dd881c896fa50",
@@ -92,8 +92,8 @@
       "bytes": 0
     },
     "config/profiles.py": {
-      "sha256": "6fde132b28839d8aa98802a3db5302177f367e7c7966d1bff651df6beda95a3d",
-      "bytes": 1106
+      "sha256": "16fa7460fae3fbe56b0339ea2d3194d87d3ac60004241ebd6105d1854ccb0f3f",
+      "bytes": 1306
     },
     "config/profiles/test2.json": {
       "sha256": "5948f0befe104925f74b0f128e12e955245f27d64e0c399b20c0aeb1749d7f24",
@@ -111,9 +111,13 @@
       "sha256": "0e03516752097b189bebb4fc508118f6ec06b0d0230bc4c4a57ab3609af39cfd",
       "bytes": 12482
     },
+    "core/archive_profile.py": {
+      "sha256": "0947232aee23b7c65b8b1fa60b0edf8381041bc27b3335fb993645efdfc69047",
+      "bytes": 7416
+    },
     "core/camera_clock.py": {
-      "sha256": "c80f7a37f14a75cc795beec4e3f10b0cdce2f5f7054efe404577e7966c4d8240",
-      "bytes": 10270
+      "sha256": "6204ecedd84bbca797d07596715743d8ff84bd474d437731e0a299b14600c7b5",
+      "bytes": 10423
     },
     "core/child_filter.py": {
       "sha256": "4d74b05495533dbda2909978344afe847d0f21ad26b8fecf0e2da5692ebe10a1",
@@ -128,8 +132,8 @@
       "bytes": 22087
     },
     "core/detector.py": {
-      "sha256": "211d2571d1edc78f19c586b6dd5994780933d88a7689eaf9c22346e2aab1bb00",
-      "bytes": 11947
+      "sha256": "334bed7b6945a1bee0ea6906a0e0d4f0a9c60ab03c79b8a7095bb9e946aea05b",
+      "bytes": 13410
     },
     "core/door_sensor.py": {
       "sha256": "4ebe17bfe708aad12bf75facdca79c859888d5243cd28c114dc85a8099f2bcc8",
@@ -156,12 +160,12 @@
       "bytes": 2877
     },
     "core/reid.py": {
-      "sha256": "9cf944a22b2891fbb80551060f956c63347847a99377c42e680b444c4d4d1470",
-      "bytes": 9551
+      "sha256": "83d45bf0f4bd607fa9a9ae2ea9b6aac800556ae4694a1007f3698c0a4ab3ef4b",
+      "bytes": 10278
     },
     "core/service.py": {
-      "sha256": "5b038e5fd97a1fbe5d3de02492089cbea218a232ebe4dc5af84b6733f5d0e408",
-      "bytes": 24368
+      "sha256": "c445c2c607a38a7c0b7bb9312bc2fe0c46db4b21d2109f224d69be8d6f7f9004",
+      "bytes": 26720
     },
     "core/staff_manager.py": {
       "sha256": "ea78b3651a3313351794069880a14311332e0f9ff5640b601f3b3f2284426fa3",
@@ -176,8 +180,8 @@
       "bytes": 9779
     },
     "core/video_source.py": {
-      "sha256": "c2008c1367eada8ec4190b1088902dcfbea74d95f672f85c42c530300674fe6f",
-      "bytes": 7283
+      "sha256": "412cb18a40789c626351b9cc35bf9d4bc9d72afe7f0e7b02ed034eb6e542e6d3",
+      "bytes": 7455
     },
     "core/visualization.py": {
       "sha256": "976c2acec653b30459b7a1fc5460fccf9484a692a1e07e477a24a841a36bcea5",
@@ -220,8 +224,8 @@
       "bytes": 624
     },
     "docker-compose.archive.yml": {
-      "sha256": "b42faa1228c72f9f77a9533bdbec49f02f20b0b6182f54f6cecbeefb2eaec844",
-      "bytes": 2070
+      "sha256": "a29ce14639f01b78d00f444ebcb1d89f6816197e6f08954c07b56089be3d8322",
+      "bytes": 2144
     },
     "docker-compose.https.yml": {
       "sha256": "60ff9db5090d36a850649a14bbe3754df95959794172365f14dabf6899ce0391",
@@ -308,8 +312,8 @@
       "bytes": 0
     },
     "tools/archive_engines.py": {
-      "sha256": "44ca38d9af13500fb01028b3b8de0a90dc5401f98493f656b2dd9f78f3a6785a",
-      "bytes": 6329
+      "sha256": "becd31ea692e60f4531569b30b5a37c445a04f4197038c4e774db9288842ee3e",
+      "bytes": 6335
     },
     "tools/archive_protocol.py": {
       "sha256": "16e3c7c675e23eec75fc6e31c9ad3d021fd5f8736669ef8105d3156fa0ebb701",
@@ -320,20 +324,20 @@
       "bytes": 3775
     },
     "tools/archive_worker.py": {
-      "sha256": "88c1502480605875c09f23e6748a30674363de6c2d64c3e4e14b743b03b94e6b",
-      "bytes": 16002
+      "sha256": "c2dd0a981dcaf77ab8d1017328d3289c0460e40a3fc0e3871c288f6de4a8980f",
+      "bytes": 18118
     },
     "tools/build_clock_map.py": {
-      "sha256": "4b38f6c368201624a1be991fde5bddfbf0b42c2d83a4d04e135bc39e6652e8e3",
-      "bytes": 33019
+      "sha256": "6d614f03a046dbb9da51d168269f956a47c4fac054cc8d192d6f16be73a3767b",
+      "bytes": 34248
     },
     "tools/check_archive_cuda.py": {
       "sha256": "5a1cb476694877cb782fdc624d776950444746c79bc38e09e0598f997faf3fd1",
       "bytes": 3361
     },
     "tools/prepare_archive_web_release.py": {
-      "sha256": "b5aa22813d4b5cfb258480dc8effa604d393821fe513a332cf0a546cb7548162",
-      "bytes": 6344
+      "sha256": "dfe836f4432d79ba2b9d15ce7f66f781d914d589c7b2a0f0abac03944a5cd3ee",
+      "bytes": 6818
     },
     "tools/review_clock_map.py": {
       "sha256": "4f09c8907e946463a6b87a1ffbc0b40e2f203539a8b25919ec0a0663eab8965a",
@@ -412,8 +416,12 @@
       "bytes": 0
     },
     "web/portal/archive_export.py": {
-      "sha256": "c6b08af87fb8ceabb724539b1c7ee7701e11fded8be01a8f3ebab8430a904933",
-      "bytes": 10925
+      "sha256": "0cf514b459e94a3c56dbec6b531d52916d86b55f137070669c366278452d8912",
+      "bytes": 12583
+    },
+    "web/portal/archive_profile_export.py": {
+      "sha256": "0f501986d3d7cc378191b9f99ec098a0107cecd6abb6b5d0eac0dd2a9c4ba670",
+      "bytes": 8856
     },
     "web/portal/auth.py": {
       "sha256": "90ea412d361e345f98b55ea30d81acfdf2d3376d20c98002296e2402dbaf8fbb",
@@ -440,8 +448,8 @@
       "bytes": 0
     },
     "web/portal/management/commands/export_archive_three.py": {
-      "sha256": "62580845c08af26b1cf281e80410a0ba1f3c33afa7f76a0f10e8ecb85299f751",
-      "bytes": 2481
+      "sha256": "9e0a85aa62a8c08dc129380d6fdfe95480557216e307a00fbd7b8b44d2010dc1",
+      "bytes": 2812
     },
     "web/portal/management/commands/measure_archive_batch.py": {
       "sha256": "2909a40cf74c4e1229895ab1eee351e446feefd39b725c7edc0f2d610809c8b9",
@@ -484,8 +492,8 @@
       "bytes": 6480
     },
     "web/portal/scheduler.py": {
-      "sha256": "4e3d2b39023e99d47e69500277baa09185a5af5315b713c15f944cad02dd9ca2",
-      "bytes": 15452
+      "sha256": "394e2609b5493403b5123d6e61030ce262d55ddbe9e34dab80385f8c14b27788",
+      "bytes": 16725
     },
     "web/portal/services.py": {
       "sha256": "d315bdba688a375f8c83e248650de3653d030c34dba9dc41a6dfcc55e4c7bbcf",
