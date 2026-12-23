@@ -285,7 +285,7 @@ tar -xOzf "$out" summary.json
 
 ```powershell
 $archive = Read-Host "Путь к архиву на сервере"
-scp "root@5.188.159.38:$archive" "$env:USERPROFILE\Downloads2000-web-profile.tar.gz"
+scp "root@5.188.159.38:$archive" "$env:USERPROFILE\Downloads\a2000-web-profile.tar.gz"
 ```
 
 После выгрузки верните кабинет и выключите профилирование в SSH. Остановка требует свежего `active=0`. Тестовые тома сохраняются.
