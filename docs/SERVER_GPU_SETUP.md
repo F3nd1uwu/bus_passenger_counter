@@ -193,6 +193,116 @@ docker compose config --quiet &&
 docker compose up -d --wait postgres web caddy archive_scheduler
 ```
 
+### Профилирование трёх видео на A2000
+
+`ARCHIVE_PROFILE=1` включает профиль штатного воркера. По умолчанию он выключен. `ARCHIVE_VISION_PROFILE` выбирает профиль обработки, по умолчанию `test2`. Профиль замера сохраняет агрегаты по попыткам и непересекающиеся окна примерно по 30 секунд. Длительности измеряются на хосте и могут включать ожидание GPU. Синхронизация CUDA и дополнительные вычисления для хронометража не вводятся.
+
+Все блоки SSH выполняйте под root из `/opt/bus-passenger-counter`. Проверьте ветку командой `git branch --show-current`. Если рабочий каталог был распакован из поставки и пока не содержит Git, привяжите его один раз к соответствующей ревизии без повторного клонирования:
+
+```bash
+cd /opt/bus-passenger-counter
+bash -ec '
+  test ! -e .git
+  python3 -m tools.verify_release
+  blob=$(git hash-object release.json)
+  git init -b server
+  git remote add origin https://github.com/F3nd1uwu/bus_passenger_counter.git
+  git fetch origin server
+  base=$(for rev in $(git log origin/server --format=%H -- release.json); do
+    if [ "$(git rev-parse "$rev:release.json")" = "$blob" ]; then printf "%s\n" "$rev"; break; fi
+  done)
+  test -n "$base"
+  git reset --mixed "$base"
+  git diff --quiet
+  git branch --set-upstream-to=origin/server server
+'
+```
+
+Дождитесь `active=0`, остановите диспетчер и обновите существующий checkout. Для повтора ранее принятых MP4 используйте отдельное состояние. Резервный `.env.before-three` остаётся доступным. Для возврата после этого замера сохраните ещё одну копию текущего окружения:
+
+```bash
+cd /opt/bus-passenger-counter
+bash -ec '
+  test "$(git branch --show-current)" = server
+  docker compose exec -T archive_scheduler python -c "import json,time; from pathlib import Path; s=json.loads(Path(\"/app/webstate/dispatcher.json\").read_text()); print(s); raise SystemExit(0 if s[\"active\"] == 0 and 0 <= time.time()-s[\"updated\"] < 30 else 1)"
+  docker compose stop archive_scheduler
+  git pull --ff-only origin server
+  python3 -m tools.verify_release
+  backup=$(mktemp .env.before-profile.XXXXXX)
+  cat .env > "$backup"
+  printf "%s\n" "$backup" > /root/bus-counter-profile-env.path
+  ARCHIVE_PROFILE=1 python3 -m tools.prepare_archive_web_release --fresh
+  docker compose config --format json | python3 -c "import json,sys; e=json.load(sys.stdin)[\"services\"][\"archive_scheduler\"][\"environment\"]; print({k:e[k] for k in (\"ARCHIVE_PROFILE\",\"ARCHIVE_MAX_WORKERS\",\"ARCHIVE_THREADS_PER_WORKER\",\"ARCHIVE_VIDEO_DECODE_BACKEND\")}); raise SystemExit(e[\"ARCHIVE_PROFILE\"] != \"1\" or e[\"ARCHIVE_MAX_WORKERS\"] != \"3\")"
+'
+```
+
+Сборка и прогрев идут до переключения веб-кабинета. Старые поколения движков остаются в общем томе. Изменение кода адаптеров может потребовать один новый прогрев.
+
+```bash
+cd /opt/bus-passenger-counter
+nohup bash -ec '
+  docker compose build web archive_scheduler
+  docker compose run --rm --no-deps -T archive_scheduler python -m tools.archive_engines
+  echo WARM_OK
+' </dev/null > /root/bus-counter-profile-warm.log 2>&1 &
+```
+
+После `WARM_OK` в логе переключите сайт на чистое состояние. Прежний кабинет доступен до этой операции и вернётся после восстановления его окружения. Новый кабинет требует тестового администратора и автобус. Таблицы старого кабинета, видео, сертификаты и кеши остаются в своих томах.
+
+```bash
+cd /opt/bus-passenger-counter
+grep -qx WARM_OK /root/bus-counter-profile-warm.log &&
+docker compose stop web &&
+docker compose up -d --wait postgres &&
+docker compose run --rm --no-deps -T web_setup &&
+docker compose up -d --wait web caddy &&
+docker compose exec web python manage_web.py createsuperuser
+```
+
+В браузере загрузите записи от 16.11, 20.11 и 21.11.2026 с идентификаторами последнего прогона `CAM_DOOR_01`, `CAM_DOOR_02` и `CAM_DOOR_03` соответственно. Контрольные итоги — 1 065 908 кадров, 1 322 входа и 1 179 выходов. При пустых тестовых томах карты часов строятся заново. Затем запустите очередь:
+
+```bash
+cd /opt/bus-passenger-counter
+docker compose exec -T web python manage_web.py export_archive_three --ready &&
+docker compose up -d --no-deps --wait archive_scheduler &&
+docker compose exec -T archive_scheduler cat /app/webstate/dispatcher.json
+```
+
+Проверьте `capacity: 3` и `profiling: true`. Первые окна видны командой `docker compose exec -T archive_scheduler find /app/state/jobs -name profile-windows.jsonl`. После завершения:
+
+```bash
+cd /opt/bus-passenger-counter
+out=$(mktemp /root/a2000-web-profile-XXXXXX.tar.gz)
+docker compose exec -T archive_scheduler python manage_web.py export_archive_three --require-profile > "$out"
+printf 'Архив: %s\n' "$out"
+tar -tzf "$out"
+tar -xOzf "$out" summary.json
+```
+
+При расхождениях сохраните этот же архив. `complete` отражает общую сверку, `profile_complete` — проверку профиля. `profile.json` содержит итоги, схему вложенности и настройки, а `profile_windows.jsonl` — окна. Суммы за кадр и вложенные вызовы показывают разные срезы. Короткие окна возникают при переключении фаз и завершении попытки. При повторах фактически выполненные кадры могут пересекаться между попытками. Для покрытия считаются уникальные сохранённые порядковые номера. `decoder_pct: null` означает, что загрузка NVDEC недоступна. Начало и конец партии берутся из штатных подтверждений запуска и доставки.
+
+В Windows PowerShell вставьте полный путь, напечатанный на сервере:
+
+```powershell
+$archive = Read-Host "Путь к архиву на сервере"
+scp "root@5.188.159.38:$archive" "$env:USERPROFILE\Downloads2000-web-profile.tar.gz"
+```
+
+После выгрузки верните кабинет и выключите профилирование в SSH. Остановка требует свежего `active=0`. Тестовые тома сохраняются.
+
+```bash
+cd /opt/bus-passenger-counter
+bash -ec '
+  backup=$(cat /root/bus-counter-profile-env.path)
+  test -f "$backup"
+  docker compose exec -T archive_scheduler python -c "import json,time; from pathlib import Path; s=json.loads(Path(\"/app/webstate/dispatcher.json\").read_text()); print(s); raise SystemExit(0 if s[\"active\"] == 0 and 0 <= time.time()-s[\"updated\"] < 30 else 1)"
+  docker compose stop archive_scheduler web
+  cp -p "$backup" .env
+  ARCHIVE_PROFILE=0 python3 -m tools.prepare_archive_web_release
+  docker compose up -d --wait postgres web caddy archive_scheduler
+'
+```
+
 ### Обновление с сохранением БД
 
 Дождитесь `active=0` и сохраните PostgreSQL, служебную SQLite и приватные файлы окружения. Сохраняйте исходное имя проекта, список слоёв Compose, тома и сертификаты Caddy. В Git-каталоге ветки `server` используйте `git pull --ff-only origin server`. Для установки без `.git` скачайте и проверьте релиз в отдельном каталоге, затем перенесите в рабочий каталог файлы из `git archive`. Проверьте рабочую копию командой `python3 -m tools.verify_release`.

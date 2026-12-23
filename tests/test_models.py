@@ -44,6 +44,8 @@ class CropTests(unittest.TestCase):
         self.assertEqual(session.run.call_args.args[1]["images"].shape, (2, 3, 256, 128))
         self.assertEqual((profile["calls"], profile["empty_calls"], profile["valid_crops"]), (3, 2, 2))
         self.assertEqual(profile["batch_sizes"], {0: 2, 2: 1})
+        self.assertEqual(profile["request_sizes"], {0: 1, 1: 1, 3: 1})
+        self.assertEqual(profile["session_batch_sizes"], {2: 1})
         for stage in ("crop_ns", "empty_crop_ns", "input_ns", "session_run_ns", "output_ns"):
             self.assertGreater(profile[stage], 0)
 
@@ -83,8 +85,12 @@ class CropTests(unittest.TestCase):
                 chunks = [min(12, size - start) for start in range(0, size, 12)]
                 self.assertEqual(calls, chunks + ([size] if size else []))
                 np.testing.assert_array_equal(actual, expected)
+        measured = candidate.enable_onnx_profile()
+        np.testing.assert_array_equal(candidate.encode_many(frame, boxes), baseline.encode_many(frame, boxes))
+        self.assertEqual(measured["request_sizes"], {25: 1})
+        self.assertEqual(measured["session_batch_sizes"], {12: 2, 1: 1})
         similarity = candidate.cosine_summary()
-        self.assertEqual(similarity["count"], 41)
+        self.assertEqual(similarity["count"], 66)
         self.assertAlmostEqual(similarity["min"], 1, places=6)
 
 

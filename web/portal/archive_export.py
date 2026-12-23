@@ -144,7 +144,7 @@ def telemetry_summary(samples):
                 sampled_peak_vram_mib=max((gpu['memory_mib'] for row in samples for gpu in row['gpu']), default=None))
 
 
-def write_batch(output, jobs, state, db, revision):
+def write_batch(output, jobs, state, db, revision, *, require_profile=False, profile_diagnostics=None):
     def encode(value):
         return json.dumps(value, default=str, ensure_ascii=False, indent=2).encode('utf-8')
 
@@ -180,13 +180,37 @@ def write_batch(output, jobs, state, db, revision):
             issues.append('No 30-second telemetry samples recorded')
         if started and min(started) < all_ready:
             issues.append('Processing began before the last upload became ready')
+        profile_issues = []
+        has_profile = require_profile or any(attempt.get('settings', {}).get('profiling') for report in reports
+                                             for attempt in report['attempts'])
+        if has_profile:
+            from core.archive_profile import VERSION, PARENTS
+            from .archive_profile_export import profiles_for
+            profiles, windows = [], []
+            for report in reports:
+                details, rows = profiles_for(Path(state) / str(report['id']), report)
+                profiles.append(details)
+                windows.extend(rows)
+                profile_issues.extend(details['issues'])
+            add(archive, 'profile.json', encode(dict(version=VERSION, duration_unit='ns', wall_clock='unix_utc_seconds',
+                timing='monotonic host wall time; includes device waits; no extra synchronization',
+                nesting=PARENTS, window_target_seconds=30, profile_complete=not profile_issues, jobs=profiles)))
+            add(archive, 'profile_windows.jsonl', ''.join(json.dumps(row) + '\n' for row in sorted(
+                windows, key=lambda row: (row['start_utc'], row['job'], row['attempt']))).encode())
+            if require_profile:
+                issues.extend(profile_issues)
+            if profile_diagnostics is not None:
+                profile_diagnostics.extend(profile_issues)
         summary = dict(complete=not issues and not any(row['issues'] for row in reports),
                        source_commit=revision, issues=issues, first_job_start_at=min(started, default=None),
                        last_upload_ready_at=all_ready, final_postgres_delivery_at=final,
                        first_start_to_delivery_seconds=final - min(started) if final and started else None,
                        all_ready_to_delivery_seconds=final - all_ready if final else None,
+                       last_delivered_job=next((row['id'] for row in reports if final is not None and row['delivered_at'] == final), None),
                        engine_generations=sorted(generations), total_frames=sum(job.processed_frame for job in jobs),
                        **telemetry_summary(samples))
+        if has_profile:
+            summary['profile_complete'] = not profile_issues
         add(archive, 'summary.json', encode(summary))
         add(archive, 'jobs.json', encode(reports))
         add(archive, 'checkpoints.json', encode([dict(job=row['id'], **row['checkpoint']) for row in reports]))

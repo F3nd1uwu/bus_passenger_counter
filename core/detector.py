@@ -3,6 +3,7 @@ from ultralytics import YOLO
 import numpy as np
 from types import SimpleNamespace
 import logging
+from time import perf_counter_ns
 
 from core.reid import ReIDEncoder
 from core.types import Detection
@@ -21,6 +22,8 @@ class PersonDetector:
         self.cfg = cfg
         self.onnx_profile_prefix = onnx_profile_prefix
         self.yolo_cache = yolo_cache
+        self.archive_profile = None
+        self.frame_profile = None
         path = cfg.path(cfg.MODEL_PATH)
         if not path.is_file():
             raise ValueError("MODEL_PATH must point to a local full-person detection model")
@@ -165,10 +168,26 @@ class PersonDetector:
         return detections
 
     def _detect_appearance(self, frame):
+        profile = self.archive_profile
+        if profile:
+            started = perf_counter_ns()
         result = self.model.predict(frame, classes=[self.cfg.PERSON_CLASS_ID], conf=self.appearance_tracker.detection_floor,
                                     imgsz=self.cfg.IMAGE_SIZE, device=self.cfg.DEVICE, verbose=False)[0]
+        if profile:
+            stages = {'yolo': (1, perf_counter_ns() - started)}
+            for name in ('preprocess', 'inference', 'postprocess'):
+                value = result.speed.get(name)
+                if isinstance(value, (int, float)) and np.isfinite(value) and value >= 0:
+                    profile.add('yolo_' + name, round(value * 1_000_000))
         boxes = result.boxes.cpu().numpy()
-        all_embeddings = self.reid.encode_many(frame, boxes.xyxy) if self.reid is not None else [None] * len(boxes)
+        if self.reid is None:
+            all_embeddings = [None] * len(boxes)
+        elif profile:
+            started = perf_counter_ns()
+            all_embeddings = self.reid.encode_many(frame, boxes.xyxy)
+            stages['reid'] = (1, perf_counter_ns() - started)
+        else:
+            all_embeddings = self.reid.encode_many(frame, boxes.xyxy)
         embeddings = []
         indices = []
         for index, bbox in enumerate(boxes.xyxy):
@@ -183,7 +202,12 @@ class PersonDetector:
             embeddings = [embeddings[i] for i in keep]
             selected = boxes[np.asarray(indices, dtype=int)]
         features = np.asarray(embeddings, dtype=np.float32) if self.reid is not None and embeddings else None
+        if profile:
+            started = perf_counter_ns()
         tracks = self.appearance_tracker.update(selected, img=frame, feats=features)
+        if profile:
+            stages['tracker'] = (1, perf_counter_ns() - started)
+            vest_calls = vest_ns = 0
         detections = []
         for row in tracks:
             tid, index = int(row[4]), int(row[-1])
@@ -193,7 +217,12 @@ class PersonDetector:
             probability = None
             if (self.vest is not None and float(boxes.conf[original_index]) >= self.cfg.CONFIDENCE
                     and (age < self.cfg.VEST_CONFIRM_FRAMES or age % self.cfg.FEATURE_INTERVAL_FRAMES == 0)):
+                if profile:
+                    started = perf_counter_ns()
                 probability = self.vest.predict(frame, bbox)
+                if profile:
+                    vest_calls += 1
+                    vest_ns += perf_counter_ns() - started
             self.ages[tid] = age + 1
             anchor, required = None, self.model.task == "pose" and self.cfg.POSE_ANCHOR == "head"
             if required and result.keypoints is not None:
@@ -208,4 +237,10 @@ class PersonDetector:
                                         self.appearance_tracker.identity_separations.get(tid, ())))
         active = {d.track_id for d in detections}
         self.ages = {tid: age for tid, age in self.ages.items() if tid in active}
+        if profile:
+            stages['vest'] = (vest_calls, vest_ns)
+            for name, (calls, ns) in stages.items():
+                profile.add(name, ns, calls)
+            profile.counts['detections'] += len(boxes)
+            self.frame_profile = len(boxes), stages
         return detections

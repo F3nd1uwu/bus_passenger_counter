@@ -219,6 +219,47 @@ class PostgresTests(unittest.TestCase):
                 cur.execute("SELECT total_passengers FROM daily_passenger_traffic WHERE bus_id=%s", (self.bus,))
                 self.assertEqual(cur.fetchone()[0], 1)
 
+    def test_profile_preserves_processing_and_delivered_crossing_events(self):
+        from core.archive_profile import ArchiveProfile
+
+        class Detector:
+            reid = None
+            frame_profile = (1, {})
+
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def reset(self):
+                pass
+
+            def detect(self, frame):
+                y = round(float(frame.mean()) / 10) * 10
+                return [Detection(1, (40, y-10, 60, y+10), 1, np.array([1, 0]), 0)]
+
+        with tempfile.TemporaryDirectory() as work, patch('core.service.PersonDetector', Detector):
+            root = Path(work)
+            cfg = self._service_config(root)
+            progress = []
+            first = run(cfg, on_progress=progress.append)
+            with self.db.get_cursor() as cur:
+                cur.execute('SELECT source_key FROM raw_passenger_events WHERE bus_id=%s', (self.bus,))
+                self.source_key = cur.fetchone()[0]
+                cur.execute('SELECT event_type,counted,reason,traffic_date,detected_at FROM raw_passenger_events WHERE bus_id=%s', (self.bus,))
+                events = cur.fetchall()
+            self.assertTrue(events)
+            self.tearDown()  # Run the same recording again from an empty checkpoint and event ledger.
+            profile = ArchiveProfile(root / 'windows.jsonl', interval_ns=1)
+            measured_progress = []
+            second = run(replace(cfg, STATE_PATH=str(root / 'measured.sqlite3')),
+                         on_progress=measured_progress.append, profile=profile)
+            self.assertEqual(profile.finish()['frames'], first['frames'])
+            self.assertEqual(second, first)
+            self.assertEqual({key: value for key, value in measured_progress[-1].items() if key != 'processing_fps'},
+                             {key: value for key, value in progress[-1].items() if key != 'processing_fps'})
+            with self.db.get_cursor() as cur:
+                cur.execute('SELECT event_type,counted,reason,traffic_date,detected_at FROM raw_passenger_events WHERE bus_id=%s', (self.bus,))
+                self.assertEqual(cur.fetchall(), events)
+
     def test_record_totals_cover_two_days_and_restart(self):
         from datetime import timedelta
         from core.video_source import VideoFrame

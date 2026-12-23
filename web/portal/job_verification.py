@@ -50,6 +50,7 @@ class QueueTests(TestCase):
             root = Path(work)
             for job in selected:
                 job.status, job.processed_frame, job.total_frames, job.counted_in = 'succeeded', 12, 12, 1
+                job.archive_runs = 1
                 job.started_at, job.finished_at, job.archive_sha256 = started, finished, 'b' * 64
                 job.save()
                 path = root / str(job.pk) / 'private-lease-token'
@@ -71,19 +72,20 @@ class QueueTests(TestCase):
                                   next_frame=12, processed_source_frames=12, record_totals={'in': 1, 'out': 0, 'complete': True})
                 return checkpoint, [('event', job.bus_id_snapshot, job.camera_id_snapshot, 'day', 'time', 'IN', True, '', 1)]
 
-            def make_archive(drop_events=False):
+            def make_archive(drop_events=False, require_profile=False):
                 stream = BytesIO()
                 with patch('web.portal.archive_export.local_checkpoint', side_effect=lambda path:
                            dict(source_key=path.parent.name, revision=1, outbox=0)), \
                         patch('web.portal.archive_export.postgres_rows', side_effect=lambda db, key:
                               (postgres_rows(db, key)[0], []) if drop_events else postgres_rows(db, key)):
-                    complete = write_batch(stream, selected, root, None, 'c' * 40)
+                    complete = write_batch(stream, selected, root, None, 'c' * 40, require_profile=require_profile)
                 stream.seek(0)
                 return complete, tarfile.open(fileobj=stream, mode='r:gz')
 
             complete, archive = make_archive()
             with archive:
                 self.assertTrue(complete)
+                self.assertNotIn('profile.json', archive.getnames())
                 self.assertEqual(len(archive.extractfile('events.csv').read().splitlines()), 4)
                 self.assertNotIn(b'private-lease-token', archive.extractfile('jobs.json').read())
                 for job in selected:
@@ -94,6 +96,31 @@ class QueueTests(TestCase):
                 self.assertFalse(complete)
                 issues = json.load(archive.extractfile('jobs.json'))[0]['issues']
                 self.assertIn('PostgreSQL events by source_key differ from the portal result CSV', issues)
+            complete, archive = make_archive(require_profile=True)
+            with archive:
+                self.assertFalse(complete)
+                self.assertIn('profile_windows.jsonl', archive.getnames())
+                summary = json.load(archive.extractfile('summary.json'))
+                self.assertFalse(summary['profile_complete'])
+                self.assertTrue(any('profiling not enabled' in issue for issue in summary['issues']))
+            from core.archive_profile import ArchiveProfile
+            for job in selected:
+                path = root / str(job.pk) / 'private-lease-token'
+                protocol.write(path / 'attempt.json', dict(run=1, settings=dict(profiling=True)))
+                profile = ArchiveProfile(path / 'profile-windows.jsonl')
+                profile.details['resume_count'] = 0
+                profile.switch('count')
+                for frame in range(12):
+                    profile.frame(frame, frame, profile.started, 0, {})
+                protocol.write(path / 'profile.json', profile.finish())
+            complete, archive = make_archive(require_profile=True)
+            with archive:
+                self.assertTrue(complete)
+                self.assertTrue(json.load(archive.extractfile('summary.json'))['profile_complete'])
+                self.assertEqual(len(json.load(archive.extractfile('profile.json'))['jobs']), 3)
+                data = archive.extractfile('profile_windows.jsonl').read()
+                self.assertEqual(sum(json.loads(line)['frames'] for line in data.splitlines()), 36)
+                self.assertNotIn(b'private-lease-token', data)
 
     def test_scheduler_records_cpu_and_gpu_with_current_job_progress(self):
         from .scheduler import Scheduler

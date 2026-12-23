@@ -128,7 +128,7 @@ def verify_attempt(target, before):
 
 
 def main():
-    from config.profiles import apply_profile
+    from config.profiles import apply_profile, archive_vision_profile
     from config.settings import Settings
     defaults = Settings.from_env()
     root = os.environ.get('ARCHIVE_TENSORRT_CACHE_ROOT')
@@ -136,7 +136,7 @@ def main():
         raise SystemExit('Enable the archive TensorRT Compose layer before warming engines')
     threads = int(os.environ.get('ARCHIVE_THREADS_PER_WORKER', '1'))
     cfg = apply_profile(replace(defaults, ONNX_INFERENCE_BACKEND='cuda', DEVICE='cpu'),
-                        os.environ.get('ARCHIVE_PROFILE', 'test2'))
+                        archive_vision_profile())
     cfg = replace(cfg, CPU_THREADS=threads, DETECTOR_CPU_THREADS=threads)
     manifest, reused = prepare(Path(root), cfg)
     print(json.dumps(dict(manifest, reused=reused), indent=2))

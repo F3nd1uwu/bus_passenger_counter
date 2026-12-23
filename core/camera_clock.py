@@ -167,7 +167,10 @@ class ClockMap:
         return self.excluded_until(index) is not None
 
     @classmethod
-    def load(cls, path, cfg, *, verify_source=True):
+    def load(cls, path, cfg, *, verify_source=True, profile=None):
+        def asset_hash(path):
+            return profile.call('clock_validate_sha256', sha256, path) if profile else sha256(path)
+
         try:
             payload = json.loads(Path(path).read_text(encoding='utf-8'))
         except (OSError, ValueError) as exc:
@@ -176,9 +179,9 @@ class ClockMap:
             raise ValueError('Incomplete camera clock map')
         if payload['timezone'] != cfg.TIMEZONE or payload['roi'] != list(map(float, cfg.CLOCK_ROI.split(','))):
             raise ValueError('Camera clock configuration differs from map')
-        if payload['model_sha256'] != sha256(cfg.path(cfg.CLOCK_MODEL_PATH)):
+        if payload['model_sha256'] != asset_hash(cfg.path(cfg.CLOCK_MODEL_PATH)):
             raise ValueError('Camera clock recognizer differs from map')
-        if verify_source and payload['source_sha256'] != sha256(cfg.path(cfg.VIDEO_SOURCE)):
+        if verify_source and payload['source_sha256'] != asset_hash(cfg.path(cfg.VIDEO_SOURCE)):
             raise ValueError('Camera clock map belongs to a different video')
         try:
             return cls(payload)

@@ -105,6 +105,7 @@ class ReIDEncoder:
             raise ValueError("ReID profiling requires an ONNX session")
         self.onnx_profile = {
             "calls": 0, "empty_calls": 0, "valid_crops": 0, "batch_sizes": Counter(),
+            "requested_crops": 0, "request_sizes": Counter(), "session_calls": 0, "session_batch_sizes": Counter(),
             "crop_ns": 0, "empty_crop_ns": 0, "input_ns": 0, "session_run_ns": 0, "output_ns": 0,
         }
         return self.onnx_profile
@@ -112,15 +113,27 @@ class ReIDEncoder:
     def _run_onnx(self, batch):
         size = self.max_batch or len(batch)
         if len(batch) <= size:
-            return self.session.run(None, {self.input_name: batch})[0]
+            return self._session_batch(batch)
         results = []
         for start in range(0, len(batch), size):
             chunk = batch[start:start + size]
-            result = self.session.run(None, {self.input_name: chunk})[0]
+            result = self._session_batch(chunk)
             if result.shape != (len(chunk), self.dimension):
                 raise ValueError("ReID output shape changed")
             results.append(result)
         return np.concatenate(results)
+
+    def _session_batch(self, batch):
+        profile = self.onnx_profile
+        if profile is None:
+            return self.session.run(None, {self.input_name: batch})[0]
+        started = perf_counter_ns()
+        try:
+            return self.session.run(None, {self.input_name: batch})[0]
+        finally:
+            profile["session_run_ns"] += perf_counter_ns() - started
+            profile["session_calls"] += 1
+            profile["session_batch_sizes"][len(batch)] += 1
 
     def cosine_summary(self):
         if not self.cosines:
@@ -132,6 +145,8 @@ class ReIDEncoder:
         profile = self.onnx_profile
         if profile is not None:
             started = perf_counter_ns()
+            profile["request_sizes"][len(bboxes)] += 1
+            profile["requested_crops"] += len(bboxes)
         outputs = [None] * len(bboxes)
         images, indices = [], []
         for index, bbox in enumerate(bboxes):
@@ -156,6 +171,7 @@ class ReIDEncoder:
         if self.session is not None:
             if profile is not None:
                 input_ready = perf_counter_ns()
+                prior_session_ns = profile["session_run_ns"]
             result = self._run_onnx(batch)
             if profile is not None:
                 inference_done = perf_counter_ns()
@@ -174,8 +190,7 @@ class ReIDEncoder:
             profile["batch_sizes"][len(images)] += 1
             profile["crop_ns"] += crop_ns
             profile["input_ns"] += input_ready - crops_ready
-            profile["session_run_ns"] += inference_done - input_ready
-            profile["output_ns"] += output_ns
+            profile["output_ns"] += output_ns + inference_done - input_ready - (profile["session_run_ns"] - prior_session_ns)
         if self.reference_session is not None and len(self.cosines) < 256:
             count = min(len(batch), 256 - len(self.cosines))
             reference = self.reference_session.run(None, {self.input_name: batch})[0]

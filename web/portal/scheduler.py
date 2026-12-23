@@ -33,7 +33,12 @@ class Scheduler:
         self.memory_mb = int(os.environ.get('ARCHIVE_MEMORY_PER_WORKER_MB', '1400'))
         self.max_attempts = int(os.environ.get('ARCHIVE_MAX_ATTEMPTS', '3'))
         self.cpu = min(cpu_capacity(), float(os.environ.get('ARCHIVE_CPU_BUDGET', '3')))
-        self.profile = os.environ.get('ARCHIVE_PROFILE', 'test2')
+        from config.profiles import archive_vision_profile
+        self.profile = archive_vision_profile()
+        profiling = os.environ.get('ARCHIVE_PROFILE', '0')
+        if profiling not in ('0', '1', 'test2'):
+            raise ValueError('ARCHIVE_PROFILE must be 0 or 1')
+        self.profiling = profiling == '1'
         self.backend = os.environ.get('ARCHIVE_DETECTOR_BACKEND', 'onnx')
         self.inference_backend = os.environ.get('ARCHIVE_INFERENCE_BACKEND', 'cpu')
         self.video_decode_backend = os.environ.get('ARCHIVE_VIDEO_DECODE_BACKEND', 'opencv')
@@ -66,7 +71,9 @@ class Scheduler:
         spec = dict(root=str(root), attempt_dir=str(attempt), token=token, source=str(paths(job.upload)[1]),
                     bus=job.bus_id_snapshot, camera=job.camera_id_snapshot,
                     threads=self.threads, profile=self.profile, backend=self.backend, clock_library=self.clock_library,
-                    inference_backend=self.inference_backend, video_decode_backend=self.video_decode_backend)
+                    inference_backend=self.inference_backend, video_decode_backend=self.video_decode_backend,
+                    profiling=self.profiling, queue_wait_ns=max(0, round((time.time()-job.available_at.timestamp())*1e9)),
+                    spawn_ns=time.perf_counter_ns())
         if job.phase == 'preparing_clock':
             spec['stage'] = 'clock'
         elif self.parallel_days:
@@ -81,7 +88,7 @@ class Scheduler:
                 capacity=min(self.max_workers, math.floor(self.cpu / self.threads)),
                 cpu_budget=self.cpu, cpu_max=read('/sys/fs/cgroup/cpu.max'),
                 memory_max=read('/sys/fs/cgroup/memory.max'), threads=self.threads,
-                profile=self.profile, inference=self.inference_backend, decoder=self.video_decode_backend,
+                profile=self.profile, profiling=self.profiling, inference=self.inference_backend, decoder=self.video_decode_backend,
                 frame_stride=os.environ.get('FRAME_STRIDE', '1'),
                 yolo_fp16=os.environ.get('YOLO_TENSORRT_FP16', '0'),
                 reid_fp16=os.environ.get('REID_TENSORRT_FP16', '0'))))
@@ -186,7 +193,8 @@ class Scheduler:
             if free_cpu is not None:
                 free_cpu -= self.threads
         protocol.write(settings.STATE_DIR / 'dispatcher.json', dict(updated=time.time(), active=len(self.active),
-            capacity=min(self.max_workers, math.floor(self.cpu/self.threads)), available_memory_mb=round(available)))
+            capacity=min(self.max_workers, math.floor(self.cpu/self.threads)), available_memory_mb=round(available),
+            profiling=self.profiling))
         if self.telemetry and self.active and time.monotonic() >= self.next_sample:
             self.next_sample = time.monotonic() + 30
             self.sample()
@@ -207,6 +215,18 @@ class Scheduler:
                     utilization, memory = (value.strip() for value in line.split(','))
                     gpu.append(dict(utilization_pct=int(utilization), memory_mib=int(memory)))
             except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        if self.profiling and gpu:
+            for item in gpu:
+                item['decoder_pct'] = None
+            try:
+                output = subprocess.check_output(['nvidia-smi', 'dmon', '-s', 'u', '-c', '1'],
+                    text=True, timeout=2, stderr=subprocess.DEVNULL)
+                lines = [line.split() for line in output.splitlines()]
+                column = next(row[1:].index('dec') for row in lines if row[:2] == ['#', 'gpu'] and 'dec' in row)
+                for item, row in zip(gpu, (row for row in lines if row and row[0].isdigit())):
+                    item['decoder_pct'] = int(row[column]) if row[column].isdigit() else None
+            except (OSError, ValueError, subprocess.SubprocessError, StopIteration, IndexError):
                 pass
         for item in self.active.values():
             progress = protocol.read(item['attempt'] / 'progress.json')
