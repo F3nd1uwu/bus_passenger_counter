@@ -13,6 +13,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from core.archive_profile import ArchiveProfile, direct
+from core.yolo_batch import archive_yolo_batch, validate_archive_batch
 from tools import archive_protocol as protocol
 from tools.archive_engines import EngineCacheError, copy_for_attempt, verify_attempt
 from tools.archive_resources import ProcessLock
@@ -22,7 +23,7 @@ class ReviewRequired(Exception):
     pass
 
 
-def freeze_recipe(cfg, path):
+def freeze_recipe(cfg, path, *, yolo_batch=1):
     values = {k: v for k, v in asdict(cfg).items() if not k.startswith('DB_')
               and k not in ('CPU_THREADS', 'DETECTOR_CPU_THREADS', 'STATE_PATH', 'SYNC_INTERVAL_SEC', 'CHECKPOINT_INTERVAL_SEC')}
     if values.get('ONNX_INFERENCE_BACKEND') == 'cpu':
@@ -33,6 +34,8 @@ def freeze_recipe(cfg, path):
         values.pop('REID_TENSORRT_FP16', None)
     if cfg.VIDEO_DECODE_BACKEND == 'opencv':
         values.pop('VIDEO_DECODE_BACKEND', None)
+    if yolo_batch == 4:
+        values['ARCHIVE_YOLO_BATCH'] = yolo_batch
     assets = ['MODEL_PATH', 'REID_MODEL_PATH', 'TRACKER_PATH', 'CLOCK_MODEL_PATH']
     if cfg.STAFF_MODE == 'model':
         assets.append('VEST_MODEL_PATH')
@@ -155,6 +158,7 @@ def execute(spec):
     attempt = Path(spec['attempt_dir'])
     token = spec['token']
     stage = spec.get('stage')
+    yolo_batch = archive_yolo_batch(spec.get('yolo_batch', 1))
     stop = Event()
     lease_lost = Event()
     lock = None
@@ -211,6 +215,9 @@ def execute(spec):
                       YOLO_TENSORRT_FP16=0 if stage == 'clock' else defaults.YOLO_TENSORRT_FP16,
                       REID_TENSORRT_FP16=0 if stage == 'clock' else defaults.REID_TENSORRT_FP16)
         cfg.validate()
+        if stage != 'clock':
+            validate_archive_batch(yolo_batch, spec['profile'], cfg.CPU_DETECTOR_BACKEND, cfg.ONNX_INFERENCE_BACKEND,
+                                   cfg.VIDEO_DECODE_BACKEND, cfg.FRAME_STRIDE, cfg.YOLO_TENSORRT_FP16, cfg.REID_TENSORRT_FP16)
         if stage == 'count':
             from core.camera_clock import ClockMap
             try:
@@ -226,7 +233,7 @@ def execute(spec):
                 raise ReviewRequired('Файл или подтверждённая карта времени изменились.') from exception
         else:
             if stage is None:
-                measure('recipe', freeze_recipe, cfg, root / 'recipe.json')
+                measure('recipe', freeze_recipe, cfg, root / 'recipe.json', yolo_batch=yolo_batch)
             publish(phase='clock')
             if profile:
                 profile.switch('clock')
@@ -253,7 +260,7 @@ def execute(spec):
             outcome, error = 'clock_ready', ''
             return
         if stage == 'count':
-            measure('recipe', freeze_recipe, cfg, root / 'recipe.json')
+            measure('recipe', freeze_recipe, cfg, root / 'recipe.json', yolo_batch=yolo_batch)
         elif profile:
             profile.switch('count_setup')
         publish(phase='processing', total_frames=clock.end_frame,
@@ -268,6 +275,8 @@ def execute(spec):
             mark(first_frame_at=time.time(), first_frame_index=index)
 
         options = dict(on_first_frame=first_frame, **profile_extra)
+        if yolo_batch == 4:
+            options['yolo_batch'] = yolo_batch
         if cfg.REID_TENSORRT_FP16:
             options.update(onnx_audit_dir=attempt, onnx_cache_root=root / "tensorrt")
         cache_root = os.getenv('ARCHIVE_TENSORRT_CACHE_ROOT')
@@ -276,7 +285,8 @@ def execute(spec):
             if shared_cache.exists():
                 shutil.rmtree(shared_cache)
             mark(cache_copy_started_at=time.time())
-            warm, before = measure('cache_copy_verify', copy_for_attempt, Path(cache_root), cfg, shared_cache)
+            warm, before = measure('cache_copy_verify', copy_for_attempt, Path(cache_root), cfg, shared_cache,
+                                   **({'yolo_batch': yolo_batch} if yolo_batch == 4 else {}))
             mark(cache_copy_finished_at=time.time())
             evidence = {'generation': warm, 'verified_after_load': False, 'verified_after_count': False}
             protocol.write(attempt / 'engines.json', evidence)

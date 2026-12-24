@@ -18,6 +18,28 @@ def metrics(value, keys):
     return value
 
 
+YOLO_KEY = re.compile(r'(count|replay):([1-4]):(full|eof|read_gap|resume|reset|shape|limit)')
+
+
+def yolo_summary(groups):
+    result = {}
+    for mode in ('count', 'replay'):
+        sizes, tails = {}, {}
+        frames = runs = elapsed = 0
+        for key, (calls, ns) in groups.items():
+            scope, size, reason = key.split(':')
+            if scope == mode:
+                sizes[size] = sizes.get(size, 0) + calls
+                frames += int(size)*calls
+                runs += calls
+                elapsed += ns
+                if reason != 'full':
+                    tails[reason] = tails.get(reason, 0) + calls
+        result[mode] = dict(input_sizes=sizes, tails=tails, runs=runs, frames=frames, elapsed_ns=elapsed,
+                            ns_per_batch=elapsed/runs if runs else None, ns_per_frame=elapsed/frames if frames else None)
+    return result
+
+
 def attempt_profile(path, identity):
     from core.archive_profile import (VERSION, PARENTS, STAGES, COUNTS, DETAILS, PHASES, SCENES, SCENE_STAGES,
                                       add_metrics, add_counts, add_groups)
@@ -30,6 +52,7 @@ def attempt_profile(path, identity):
     rows = []
     stages = {}
     total_counts, total_scenes, total_batches, phases = {}, {}, {}, {}
+    total_yolo = {}
     offset = 0
     coverage = []
     with path.open(encoding='utf-8') as stream:
@@ -56,6 +79,13 @@ def attempt_profile(path, identity):
                 raise ValueError('inconsistent window FPS')
             stats = metrics(row['stages'], STAGES)
             add_metrics(stages, stats)
+            yolo = row.get('yolo_batches', {})
+            if yolo:
+                if (any(not YOLO_KEY.fullmatch(key) or ((key.split(':')[1] == '4') != key.endswith(':full'))
+                        for key in yolo) or sum(pair[0] for pair in metrics(yolo, yolo).values()) != stats.get('yolo', [0])[0]
+                        or sum(pair[1] for pair in yolo.values()) != stats.get('yolo', [0, 0])[1]):
+                    raise ValueError('YOLO session batches differ from model calls or elapsed time')
+                add_metrics(total_yolo, yolo)
             scenes = row['scenes']
             if not scenes.keys() <= set(SCENES):
                 raise ValueError('unknown scene bucket')
@@ -90,10 +120,13 @@ def attempt_profile(path, identity):
             safe = {key: row[key] for key in ('phase', 'start_ns', 'end_ns', 'start_utc', 'end_utc', 'frames',
                     'warmup_frames', 'fps', 'stages', 'counts', 'scenes', 'reid_batches')}
             safe.update({key: row[key] if integer(row[key]) else None for key in ('first_frame', 'last_frame', 'first_count')})
+            if yolo:
+                safe.update(yolo_batches=yolo, scene_yolo_time='equal share of batch host time')
             rows.append(dict(identity, **safe, exclusive_ns=exclusive, remainder_ns=remainder,
                              clock_read_fps=counts.get('clock_frames_read', 0)*1e9/duration))
     if (not rows or len(rows) != total.get('windows') or stages != total.get('stages')
             or total_counts != total.get('counts') or total_scenes != total.get('scenes') or total_batches != total.get('reid_batches')
+            or total_yolo != total.get('yolo_batches', {})
             or any(sum(row[key] for row in rows) != total.get(key) for key in ('frames', 'warmup_frames'))):
         raise ValueError('window sums differ from attempt totals')
     details = {}
@@ -104,9 +137,12 @@ def attempt_profile(path, identity):
             details[key] = value
     if coverage and coverage[0][0] != details.get('resume_count'):
         raise ValueError('first window does not agree with restored checkpoint')
-    return (dict(identity, windows=len(rows), frames=total['frames'], warmup_frames=total['warmup_frames'],
-                 stages=stages, counts=total_counts, scenes=total_scenes, reid_batches=total_batches,
-                 phases=phases, details=details), rows, coverage)
+    attempt = dict(identity, windows=len(rows), frames=total['frames'], warmup_frames=total['warmup_frames'],
+                   stages=stages, counts=total_counts, scenes=total_scenes, reid_batches=total_batches,
+                   phases=phases, details=details)
+    if total_yolo:
+        attempt.update(yolo_batches=total_yolo, yolo_summary=yolo_summary(total_yolo))
+    return attempt, rows, coverage
 
 
 def profiles_for(root, report):
@@ -129,7 +165,15 @@ def profiles_for(root, report):
             continue
         attempt['settings'] = {key: raw['settings'][key] for key in
             ('release', 'capacity', 'cpu_budget', 'cpu_max', 'memory_max', 'threads', 'profile', 'inference',
-             'decoder', 'frame_stride', 'yolo_fp16', 'reid_fp16', 'profiling') if key in raw['settings']}
+             'decoder', 'frame_stride', 'yolo_fp16', 'reid_fp16', 'profiling', 'yolo_batch') if key in raw['settings']}
+        if attempt['settings'].get('yolo_batch') == 4 and raw.get('stage') != 'clock':
+            outcome = read(path.parent / 'result.json').get('outcome')
+            session = attempt.get('yolo_summary', {})
+            maximum_read_ahead = 0 if outcome == 'succeeded' else 4
+            for scope, field in (('count', 'frames'), ('replay', 'warmup_frames')):
+                excess = session.get(scope, {}).get('frames', 0) - attempt[field]
+                if not 0 <= excess <= maximum_read_ahead:
+                    issues.append(f'{marker}: YOLO {scope} inputs do not cover applied frames')
         attempts.append(attempt)
         windows.extend(rows)
         ranges.extend(coverage)
@@ -146,5 +190,12 @@ def profiles_for(root, report):
         expected = report['processed_frame']
     if covered != expected or any(end > expected for _, end in ranges):
         issues.append(f'job {job}: counted frame coverage {covered}, expected {expected}')
-    return dict(job=job, version=VERSION, unique_covered_frames=covered, expected_frames=expected,
-                attempts=sorted(attempts, key=lambda a: a['attempt']), issues=issues), windows
+    result = dict(job=job, version=VERSION, unique_covered_frames=covered, expected_frames=expected,
+                  attempts=sorted(attempts, key=lambda a: a['attempt']), issues=issues)
+    yolo = {}
+    from core.archive_profile import add_metrics
+    for attempt in attempts:
+        add_metrics(yolo, attempt.get('yolo_batches', {}))
+    if yolo:
+        result['yolo_summary'] = yolo_summary(yolo)
+    return result, windows

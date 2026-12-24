@@ -14,7 +14,8 @@ log = logging.getLogger(__name__)
 
 
 class PersonDetector:
-    def __init__(self, cfg, detection_only=False, *, onnx_profile_prefix=None, reid_options=None, yolo_cache=None):
+    def __init__(self, cfg, detection_only=False, *, onnx_profile_prefix=None, reid_options=None, yolo_cache=None,
+                 yolo_batch=1):
         # ONNX already owns a bounded thread pool; avoid a second OpenCV pool
         # for the small crop/resize operations in each worker.
         import cv2
@@ -22,6 +23,11 @@ class PersonDetector:
         self.cfg = cfg
         self.onnx_profile_prefix = onnx_profile_prefix
         self.yolo_cache = yolo_cache
+        self.yolo_batch = yolo_batch
+        self.batch_session = None
+        if yolo_batch not in (1, 4) or (yolo_batch == 4 and (
+                not cfg.YOLO_TENSORRT_FP16 or cfg.TRACKING_MODE != 'appearance' or not yolo_cache)):
+            raise ValueError('YOLO batch 4 requires an appearance detector with a TensorRT FP16 cache')
         self.archive_profile = None
         self.frame_profile = None
         path = cfg.path(cfg.MODEL_PATH)
@@ -86,22 +92,40 @@ class PersonDetector:
             options = {}
             if self.yolo_cache and self.cfg.YOLO_TENSORRT_FP16:
                 options["tensorrt_options"] = dict(trt_engine_cache_enable="True", trt_engine_cache_path=str(self.yolo_cache))
-            backend.session = onnx_session(self.cfg.path(self.cfg.MODEL_PATH), threads,
-                                           inference, profile_prefix=self.onnx_profile_prefix, **options)
+            if self.yolo_batch == 4:
+                from core.yolo_batch import BatchSession, model_profile
+                metadata = predictor.model.metadata
+                if metadata.get('dynamic') is not True or metadata.get('args', {}).get('nms'):
+                    raise ValueError('YOLO batch 4 requires a dynamic Ultralytics export with external NMS')
+                shapes = model_profile(backend.session.get_inputs(), predictor.imgsz, predictor.model.stride)
+                options["tensorrt_options"].update(shapes)
+            session = onnx_session(self.cfg.path(self.cfg.MODEL_PATH), threads,
+                                   inference, profile_prefix=self.onnx_profile_prefix, **options)
+            if self.yolo_batch == 4:
+                session = self.batch_session = BatchSession(session, shapes)
+                session.expect(self.expected_batch)
+            backend.session = session
         self._configured_backend = backend
 
     def finish_onnx_profile(self):
         from core.onnx_runtime import profiled_nodes
         return profiled_nodes(self._configured_backend.session)
 
-    def tensorrt_audit(self):
+    def tensorrt_audit(self, expected_batches=()):
         from core.onnx_runtime import TENSORRT_PROVIDER
         nodes = self.finish_onnx_profile()
-        count = sum(node.get("provider") == TENSORRT_PROVIDER and
-                    node.get("op_name", "").startswith("TRTKernel_") for node in nodes)
-        if not count:
+        verified = [node for node in nodes if node.get("provider") == TENSORRT_PROVIDER
+                    and node.get("op_name", "").startswith("TRTKernel_")]
+        if not verified:
             raise RuntimeError("Archive YOLO did not execute a TensorRT subgraph")
-        return dict(provider=TENSORRT_PROVIDER, verified_compute_nodes=count)
+        audit = dict(provider=TENSORRT_PROVIDER, verified_compute_nodes=len(verified))
+        if expected_batches:
+            from core.yolo_batch import verified_shapes
+            shapes = verified_shapes(verified)
+            if not set(expected_batches) <= {shape[0] for shape in shapes}:
+                raise RuntimeError(f'YOLO TensorRT did not verify requested batches {list(expected_batches)}: {shapes}')
+            audit.update(verified_input_shapes=[list(shape) for shape in shapes], shape_profile=self.batch_session.shapes)
+        return audit
 
     def reset(self):
         predictor = self.model.predictor
@@ -168,17 +192,32 @@ class PersonDetector:
         return detections
 
     def _detect_appearance(self, frame):
+        results, elapsed = self.predict_appearance(frame)
+        return self.apply_appearance(frame, results[0], elapsed)
+
+    def predict_appearance(self, source):
+        started = perf_counter_ns() if self.archive_profile or self.yolo_batch == 4 else None
+        if self.yolo_batch == 4:
+            size = len(source) if isinstance(source, list) else 1
+            self.expected_batch = size
+            if self.batch_session:
+                self.batch_session.expect(size)
+        results = self.model.predict(source, classes=[self.cfg.PERSON_CLASS_ID], conf=self.appearance_tracker.detection_floor,
+                                     imgsz=self.cfg.IMAGE_SIZE, device=self.cfg.DEVICE, verbose=False)
+        if self.yolo_batch == 4:
+            if self.batch_session is None or self.batch_session.calls != 1 or len(results) != size:
+                raise RuntimeError(f'Expected exactly one YOLO TensorRT call for {size} frames')
+            # The next predict call sets up a new source. Release the previous images now.
+            predictor = self.model.predictor
+            predictor.results = predictor.batch = predictor.dataset = None
+        return results, perf_counter_ns() - started if started is not None else 0
+
+    def apply_appearance(self, frame, result, yolo_ns, *, shared=False):
         profile = self.archive_profile
         if profile:
-            started = perf_counter_ns()
-        result = self.model.predict(frame, classes=[self.cfg.PERSON_CLASS_ID], conf=self.appearance_tracker.detection_floor,
-                                    imgsz=self.cfg.IMAGE_SIZE, device=self.cfg.DEVICE, verbose=False)[0]
-        if profile:
-            stages = {'yolo': (1, perf_counter_ns() - started)}
-            for name in ('preprocess', 'inference', 'postprocess'):
-                value = result.speed.get(name)
-                if isinstance(value, (int, float)) and np.isfinite(value) and value >= 0:
-                    profile.add('yolo_' + name, round(value * 1_000_000))
+            stages = {'yolo': (0 if shared else 1, yolo_ns)}
+            if not shared:
+                profile.yolo_stages(result.speed)
         boxes = result.boxes.cpu().numpy()
         if self.reid is None:
             all_embeddings = [None] * len(boxes)
@@ -240,7 +279,8 @@ class PersonDetector:
         if profile:
             stages['vest'] = (vest_calls, vest_ns)
             for name, (calls, ns) in stages.items():
-                profile.add(name, ns, calls)
+                if name != 'yolo' or not shared:
+                    profile.add(name, ns, calls)
             profile.counts['detections'] += len(boxes)
             self.frame_profile = len(boxes), stages
         return detections

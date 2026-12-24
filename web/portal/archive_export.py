@@ -180,6 +180,25 @@ def write_batch(output, jobs, state, db, revision, *, require_profile=False, pro
             issues.append('No 30-second telemetry samples recorded')
         if started and min(started) < all_ready:
             issues.append('Processing began before the last upload became ready')
+        batch4 = any(attempt.get('settings', {}).get('yolo_batch') == 4 for report in reports
+                     for attempt in report['attempts'])
+        probe_seconds = None
+        if batch4:
+            from .archive_profile_export import integer
+            from tools.archive_yolo_probe import export_probe
+            try:
+                raw = read(Path(state) / 'yolo-batch-probe.json')
+                if (raw.get('jobs') != [job.pk for job in jobs] or not integer(raw.get('job'))
+                        or raw['job'] not in raw['jobs'] or raw.get('release') != revision
+                        or len(generations) != 1 or raw.get('generation') not in generations):
+                    raise ValueError('Missing batch 4 probe for this release, batch or engine generation')
+                probe = export_probe(raw)
+                if not started or not all_ready <= probe['started_at'] <= probe['finished_at'] <= min(started):
+                    raise ValueError('Batch 4 probe did not run between readiness and dispatch')
+                probe_seconds = probe['duration_ns']/1e9
+                add(archive, 'yolo_batch_probe.json', encode(probe))
+            except (OSError, ValueError, TypeError, KeyError) as error:
+                issues.append(f'YOLO batch probe: {error}')
         profile_issues = []
         has_profile = require_profile or any(attempt.get('settings', {}).get('profiling') for report in reports
                                              for attempt in report['attempts'])
@@ -211,6 +230,8 @@ def write_batch(output, jobs, state, db, revision, *, require_profile=False, pro
                        **telemetry_summary(samples))
         if has_profile:
             summary['profile_complete'] = not profile_issues
+        if batch4:
+            summary.update(yolo_batch=4, yolo_probe_seconds=probe_seconds)
         add(archive, 'summary.json', encode(summary))
         add(archive, 'jobs.json', encode(reports))
         add(archive, 'checkpoints.json', encode([dict(job=row['id'], **row['checkpoint']) for row in reports]))

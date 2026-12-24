@@ -151,10 +151,67 @@ def synchronize(store, db):
             return
 
 
+def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts, align, max_frames):
+    pending = []
+    counted = 0
+
+    def infer(reason):
+        size = len(pending)
+        if stop.is_set() or not size:
+            return
+        results, elapsed = detector.predict_appearance([entry[0].image for entry in pending])
+        if profile:
+            profile.yolo_batch(size, reason, pending[0][1], elapsed, results[0].speed)
+        if stop.is_set():
+            pending.clear()
+            return
+        per_frame, remainder = divmod(elapsed, size)
+        for index, ((packet, warmup, read_ns), result) in enumerate(zip(pending, results)):
+            yield packet, warmup, result, per_frame + (index < remainder), read_ns, index == size - 1
+        pending.clear()
+
+    while not stop.is_set():
+        started = time.perf_counter_ns() if profile else 0
+        packet = measure('reader_read', reader.read)
+        if packet is None:
+            yield from infer('eof' if reader.eof else 'read_gap')
+            yield None
+            if reader.eof:
+                return
+            continue
+        warmup = (packet.media_seconds <= resume_pts + 1e-7 if resume_pts is not None else packet.index < cursor)
+        if align and not warmup:
+            packet.index = cursor
+            reader.index = cursor + 1
+            align = False
+        # A decoder may reuse its host buffer on the very next read.
+        packet.image = packet.image.copy()
+        read_ns = time.perf_counter_ns() - started if profile else 0
+        if pending:
+            if warmup != pending[0][1]:
+                yield from infer('resume')
+            elif packet.discontinuity or packet.time_discontinuity:
+                yield from infer('reset')
+            elif packet.image.shape != pending[0][0].image.shape:
+                yield from infer('shape')
+        pending.append((packet, warmup, read_ns))
+        counted += not warmup
+        if len(pending) == 4:
+            yield from infer('full')
+        if max_frames is not None and counted >= max_frames:
+            yield from infer('limit')
+            return
+
+
 def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None, onnx_cache_root=None,
-        onnx_cache_guard=None, on_first_frame=None, profile=None):
+        onnx_cache_guard=None, on_first_frame=None, profile=None, yolo_batch=1):
     cfg.validate()
+    if yolo_batch not in (1, 4) or (yolo_batch == 4 and (
+            preview or detection_only or not onnx_cache_guard or not cfg.REID_TENSORRT_FP16
+            or not cfg.YOLO_TENSORRT_FP16 or cfg.TRACKING_MODE != 'appearance'
+            or cfg.FRAME_STRIDE != 1 or cfg.VIDEO_DECODE_BACKEND != 'nvdec')):
+        raise ValueError('YOLO batch 4 requires an archive appearance job with NVDEC, FRAME_STRIDE=1 and verified TensorRT caches')
     measure = profile.call if profile else direct
     if profile:
         profile.count_started = time.perf_counter_ns()
@@ -179,6 +236,8 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         clock_map = measure('clock_validate', ClockMap.load, cfg.path(cfg.CLOCK_MAP_PATH), cfg,
                             **({'profile': profile} if profile else {}))
     options = {}
+    if yolo_batch == 4:
+        options['yolo_batch'] = yolo_batch
     audit_yolo = False
     if cfg.REID_TENSORRT_FP16:
         if onnx_audit_dir is None or detection_only:
@@ -287,6 +346,8 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 log.info("Restored checkpoint revision %s; queued events %s", saved["revision"], store.pending_count())
         resume_at = max(0, next_frame - cfg.REPLAY_FRAMES) if kind == "file" and not preview else next_frame
         reader = VideoSource(cfg, start=start, resume_frame=resume_at, stop=stop, clock_map=clock_map)
+        packets = (batched_packets(reader, detector, stop, measure, profile, next_frame,
+                                   resume_media_seconds, align_resume_cursor, max_frames) if yolo_batch == 4 else None)
         if profile:
             reader.archive_profile = profile
             profile.switch('count')
@@ -317,7 +378,14 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 except TRANSIENT_DB_ERRORS:
                     log.warning("PostgreSQL unavailable; durable queued events: %s", store.pending_count())
                 last_sync = time.monotonic()
-            packet = measure('reader_read', reader.read) if profile else reader.read()
+            if packets is None:
+                packet = measure('reader_read', reader.read) if profile else reader.read()
+            else:
+                packet = prepared = result = None
+                prepared = next(packets, None)
+                packet = prepared[0] if prepared else None
+                if stop.is_set():
+                    break
             if packet is None:
                 if reader.eof:
                     if preview and engine:
@@ -336,9 +404,14 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                     completed = True
                     break
                 continue
-            warmup = not preview and (packet.media_seconds <= resume_media_seconds + 1e-7
-                                      if resume_media_seconds is not None else packet.index < next_frame)
-            if align_resume_cursor and not warmup:
+            if packets is not None:
+                _, warmup, result, yolo_ns, read_ns, end_batch = prepared
+                if profile:
+                    frame_ns = time.perf_counter_ns()
+            else:
+                warmup = not preview and (packet.media_seconds <= resume_media_seconds + 1e-7
+                                          if resume_media_seconds is not None else packet.index < next_frame)
+            if packets is None and align_resume_cursor and not warmup:
                 # MP4 random seeks may report a frame index a few frames off.
                 # Decode through the saved PTS, then restore the logical cursor.
                 packet.index = next_frame + (-next_frame % cfg.FRAME_STRIDE)
@@ -349,15 +422,20 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 detector.reset()
                 if engine and not warmup and (preview or packet.time_discontinuity):
                     reset_events = engine.reset_tracking()
-            detections = measure('detector', detector.detect, packet.image) if profile else detector.detect(packet.image)
+            if packets is None:
+                detections = measure('detector', detector.detect, packet.image) if profile else detector.detect(packet.image)
+            else:
+                detections = measure('detector', detector.apply_appearance, packet.image, result, yolo_ns, shared=True)
             if audit_yolo:
-                write_json_atomic(audit_dir / "yolo-audit.json", detector.tensorrt_audit())
+                evidence = (detector.tensorrt_audit((detector.expected_batch,)) if packets is not None
+                            else detector.tensorrt_audit())
+                write_json_atomic(audit_dir / "yolo-audit.json", evidence)
                 if onnx_cache_guard:
                     measure('cache_verify', onnx_cache_guard)
                 audit_yolo = False
             if warmup:
                 if profile:
-                    profile.frame(packet.index, None, frame_ns)
+                    profile.frame(packet.index, None, frame_ns, **({'flush': end_batch} if packets is not None else {}))
                 continue
             children = getattr(detector, 'child_observations', ())
             if engine and profile:
@@ -410,7 +488,8 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
             processed += 1
             if profile:
                 scene = detector.frame_profile or (None, None)
-                profile.frame(packet.index, profile.details['resume_count'] + processed - 1, frame_ns, *scene)
+                estimate = dict(extra_ns=read_ns + yolo_ns, flush=end_batch) if packets is not None else {}
+                profile.frame(packet.index, profile.details['resume_count'] + processed - 1, frame_ns, *scene, **estimate)
             if on_progress and time.monotonic() - last_progress >= 5:
                 on_progress(dict(processed_frame=next_frame, total_frames=reader.total_frames,
                                  counted_in=record_totals.incoming, counted_out=record_totals.outgoing,
