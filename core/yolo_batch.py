@@ -40,9 +40,10 @@ class BatchSession:
         self.low = tuple(map(int, low.split('x')))
         self.high = tuple(map(int, shapes['trt_profile_max_shapes'].rsplit(':', 1)[1].split('x')))
 
-    def expect(self, size):
+    def expect(self, size, before_run=None):
         self.expected = size
         self.calls = 0
+        self.before_run = before_run
 
     def get_inputs(self):
         return self.session.get_inputs()
@@ -55,6 +56,9 @@ class BatchSession:
         if (self.calls or len(shape) != 4 or shape[0] != self.expected
                 or not all(low <= dim <= high for low, dim, high in zip(self.low, shape, self.high))):
             raise RuntimeError(f'YOLO expected one TensorRT input for {self.expected} frames, got {shape}')
+        callback, self.before_run = self.before_run, None
+        if callback is not None:
+            callback()
         self.calls += 1
         return self.session.run(outputs, inputs)
 

@@ -4,12 +4,13 @@ from tempfile import TemporaryDirectory
 from threading import Event, get_ident
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from core.archive_profile import ArchiveProfile, direct
 from core.archive_read_ahead import ReadAhead
+from core.detector import PersonDetector
 from core.service import batched_packets
 from core.video_source import VideoFrame
 from core.yolo_batch import BatchSession, model_profile, verified_shapes
@@ -24,7 +25,8 @@ class BatchTests(unittest.TestCase):
                 batches, output = self.consume(4+tail)
                 self.assertEqual(batches, [[0, 1, 2, 3], list(range(4, 4+tail))])
                 self.assertEqual(output, [(i, i, i, False, i) for i in range(4+tail)])
-                self.assertEqual(self.consume(4+tail, read_ahead=True), (batches, output))
+                for mode in ('early', 'inference'):
+                    self.assertEqual(self.consume(4+tail, read_ahead=True, mode=mode), (batches, output))
 
     def test_resume_cursor_and_time_cut_split_batches(self):
         batches, output = self.consume(9, cut=5, cursor=5, resume_pts=2, skew=-2)
@@ -32,6 +34,8 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(output, [(i-2, i, i, True, i) for i in range(3)] +
                          [(i+2, i, i, False, i) for i in range(3, 9)])
         self.assertEqual(self.consume(9, cut=5, cursor=5, resume_pts=2, skew=-2, read_ahead=True), (batches, output))
+        self.assertEqual(self.consume(9, cut=5, cursor=5, resume_pts=2, skew=-2, read_ahead=True, mode='inference'),
+                         (batches, output))
 
     def test_prefetch_preserves_shape_and_timestamp_discontinuities(self):
         def factory():
@@ -45,20 +49,21 @@ class BatchTests(unittest.TestCase):
             source.read = change_shape
             return source
         batches = []
-        def infer(images):
+        def infer(images, *, before_run):
+            before_run()
             batches.append((len(images), images[0].shape))
             return images, 0
         stop = Event()
         reader = ReadAhead(factory, stop, 0, None, False, profiling=False)
         try:
             packets = batched_packets(reader, SimpleNamespace(predict_appearance=infer), stop, direct,
-                                      None, 0, None, False, None, read_ahead=True)
+                                      None, 0, None, False, None, read_ahead=True, read_ahead_start='inference')
             self.assertEqual([p[0].timestamp for p in packets if p is not None], list(range(7)))
             self.assertEqual(batches, [(3, (4, 4, 3)), (2, (2, 4, 3)), (2, (2, 4, 3))])
         finally:
             reader.close()
 
-    def test_prefetch_overlaps_inference_and_closes_full_queue_on_consumer_failure(self):
+    def test_prefetch_starts_at_session_and_closes_full_queue_on_consumer_failure(self):
         ahead_ready = Event()
         owner_calls = []
         main = get_ident()
@@ -78,8 +83,10 @@ class BatchTests(unittest.TestCase):
             return source
         stop = Event()
         reader = ReadAhead(factory, stop, 0, None, False, profiling=True)
-        def infer(images):
+        def infer(images, *, before_run):
             self.assertEqual(get_ident(), main)
+            self.assertFalse(ahead_ready.is_set())
+            before_run()
             self.assertTrue(ahead_ready.wait(2))
             self.assertEqual([int(im[0, 0, 0]) for im in images], [0, 1, 2, 3])
             with reader.condition:
@@ -87,7 +94,7 @@ class BatchTests(unittest.TestCase):
             raise RuntimeError('consumer failure')
         try:
             packets = batched_packets(reader, SimpleNamespace(predict_appearance=infer), stop, direct,
-                                      None, 0, None, False, None, read_ahead=True)
+                                      None, 0, None, False, None, read_ahead=True, read_ahead_start='inference')
             with self.assertRaisesRegex(RuntimeError, 'consumer failure'):
                 next(packets)
         finally:
@@ -98,6 +105,27 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(maximum, [4])
         _, counts = reader.take_stats()
         self.assertEqual((counts['read'], counts['transferred'], counts['max_depth']), (8, 4, 4))
+
+    def test_prefetch_closes_full_queue_when_preparation_fails_or_is_cancelled(self):
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                stop = Event()
+                reader = ReadAhead(lambda: self.reader(20), stop, 0, None, False, profiling=True)
+                def infer(images, *, before_run):
+                    if cancel:
+                        stop.set()
+                        before_run()
+                    raise ValueError('preprocessing failed')
+                try:
+                    packets = batched_packets(reader, SimpleNamespace(predict_appearance=infer), stop, direct,
+                                              None, 0, None, False, None, read_ahead=True, read_ahead_start='inference')
+                    with self.assertRaises(InterruptedError if cancel else ValueError):
+                        next(packets)
+                finally:
+                    reader.close()
+                self.assertFalse(reader.thread.is_alive())
+                _, counts = reader.take_stats()
+                self.assertEqual((counts['read'], counts['transferred']), (4, 4))
 
     def test_decoder_failure_is_ordered_after_buffered_frames(self):
         def factory():
@@ -176,9 +204,11 @@ class BatchTests(unittest.TestCase):
         reader.read = read
         return reader
 
-    def consume(self, count, cut=None, cursor=0, resume_pts=None, skew=0, read_ahead=False):
+    def consume(self, count, cut=None, cursor=0, resume_pts=None, skew=0, read_ahead=False, mode='early'):
         batches = []
-        def infer(images):
+        def infer(images, *, before_run=None):
+            if before_run:
+                before_run()
             values = [int(image[0, 0, 0]) for image in images]
             batches.append(values)
             return values, 0
@@ -189,11 +219,59 @@ class BatchTests(unittest.TestCase):
                   if read_ahead else source())
         try:
             packets = batched_packets(reader, SimpleNamespace(predict_appearance=infer), stop, direct, None, cursor,
-                                      resume_pts, bool(skew), None, read_ahead=read_ahead)
+                                      resume_pts, bool(skew), None, read_ahead=read_ahead, read_ahead_start=mode)
             return batches, [(p[0].index, p[0].timestamp, p[0].media_seconds, p[1], p[2])
                              for p in packets if p is not None]
         finally:
             reader.close()
+
+    def test_callback_after_validation_and_preparation_with_lazy_session(self):
+        from config.settings import Settings
+
+        calls = []
+        input_info = SimpleNamespace(name='images', type='tensor(float)', shape=['batch', 3, 'h', 'w'])
+        raw = Mock()
+        raw.run.side_effect = lambda *_: calls.append('onnx')
+        backend = SimpleNamespace(session=Mock(get_inputs=Mock(return_value=[input_info])))
+        predictor = SimpleNamespace(model=SimpleNamespace(backend=backend, metadata={'dynamic': True}, stride=32),
+                                    imgsz=(640, 640))
+        detector = PersonDetector.__new__(PersonDetector)
+        detector.batch_session = detector._configured_backend = detector.archive_profile = None
+        detector.yolo_batch = 4
+        detector.cfg = Settings(YOLO_TENSORRT_FP16=1)
+        detector.yolo_cache = Path('cache')
+        detector.onnx_profile_prefix = None
+        detector.appearance_tracker = SimpleNamespace(detection_floor=.1)
+        failure = None
+        def predict(images, **_):
+            calls.append('prepare')
+            detector._configure_onnx(predictor)
+            if failure == 'prepare':
+                raise RuntimeError('preparation failed')
+            backend.session.run(None, {'images': np.empty((1 if failure == 'shape' else len(images), 3, 384, 640))})
+            return images
+        detector.model = SimpleNamespace(predict=predict, predictor=predictor)
+        grant = lambda: calls.append('grant')
+        with patch('core.onnx_runtime.onnx_session', return_value=raw):
+            detector.predict_appearance([None]*4, before_run=grant)
+            self.assertEqual(calls, ['prepare', 'grant', 'onnx'])
+            for failure in ('prepare', 'shape'):
+                calls.clear()
+                with self.assertRaises(RuntimeError):
+                    detector.predict_appearance([None]*3, before_run=grant)
+                self.assertEqual(calls, ['prepare'])
+                self.assertIsNone(detector.batch_session.before_run)
+            failure = None
+            calls.clear()
+            raw.run.side_effect = RuntimeError('onnx failure')
+            with self.assertRaisesRegex(RuntimeError, 'onnx failure'):
+                detector.predict_appearance([None]*2, before_run=grant)
+            self.assertEqual(calls, ['prepare', 'grant'])
+            self.assertIsNone(detector.batch_session.before_run)
+            calls.clear()
+            raw.run.side_effect = lambda *_: calls.append('onnx')
+            detector.predict_appearance([None])
+            self.assertEqual(calls, ['prepare', 'onnx'])
 
     def test_session_validates_real_input_instead_of_ultralytics_request(self):
         image = SimpleNamespace(name='images', type='tensor(float)', shape=['batch', 3, 'h', 'w'])

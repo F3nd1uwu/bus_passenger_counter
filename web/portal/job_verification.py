@@ -125,13 +125,15 @@ class QueueTests(TestCase):
             for job in selected:
                 path = root / str(job.pk) / 'private-lease-token'
                 protocol.write(path / 'attempt.json', dict(run=1, stage='count',
-                               settings=dict(profiling=True, yolo_batch=4, read_ahead=True)))
+                               settings=dict(profiling=True, yolo_batch=4, read_ahead=True, read_ahead_start='inference')))
                 (path / 'profile-windows.jsonl').unlink()
                 profile = ArchiveProfile(path / 'profile-windows.jsonl')
                 profile.details['resume_count'] = 0
                 profile.switch('count')
                 for start in range(0, 12, 4):
                     profile.yolo_batch(4, 'full', False, 120, {})
+                    profile.counts.update(reader_grants=1, reader_granted_frames=4,
+                                          yolo_session_runs=1, yolo_session_frames=4)
                     for frame in range(start, start+4):
                         profile.frame(frame, frame, profile.started, 0, {'yolo': (0, 30)})
                 profile.read_ahead = SimpleNamespace(take_stats=lambda: (
@@ -156,6 +158,7 @@ class QueueTests(TestCase):
                 summary = json.load(archive.extractfile('summary.json'))
                 self.assertTrue(summary['profile_complete'])
                 self.assertTrue(summary['read_ahead'])
+                self.assertEqual(summary['read_ahead_start'], 'inference')
                 self.assertEqual(summary['yolo_probe_seconds'], .1)
                 probe = json.load(archive.extractfile('yolo_batch_probe.json'))
                 self.assertIn('No people', probe['limitation'])
@@ -163,6 +166,20 @@ class QueueTests(TestCase):
                 profiles = json.load(archive.extractfile('profile.json'))['jobs']
                 self.assertEqual([job['yolo_summary']['count']['runs'] for job in profiles], [3, 3, 3])
                 self.assertEqual([job['read_ahead']['applied'] for job in profiles], [12, 12, 12])
+            windows_path = path / 'profile-windows.jsonl'
+            rows = [json.loads(line) for line in windows_path.read_text().splitlines()]
+            with_grants = next(row for row in rows if row['counts'].get('reader_grants'))
+            with_grants['counts']['reader_grants'] -= 1
+            windows_path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+            total = protocol.read(path / 'profile.json')
+            total['counts']['reader_grants'] -= 1
+            protocol.write(path / 'profile.json', total)
+            complete, archive = make_archive(require_profile=True)
+            with archive:
+                self.assertFalse(complete)
+                summary = json.load(archive.extractfile('summary.json'))
+                self.assertFalse(summary['profile_complete'])
+                self.assertTrue(any('read-ahead grants do not match YOLO packets' in issue for issue in summary['issues']))
 
     def test_scheduler_records_cpu_and_gpu_with_current_job_progress(self):
         from .scheduler import Scheduler

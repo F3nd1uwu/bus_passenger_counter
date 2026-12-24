@@ -344,8 +344,10 @@ class PostgresTests(unittest.TestCase):
                 y = int(frame[0, 0, 0])
                 return [Detection(1, (40, y-10, 60, y+10), 1, np.array([1, 0]), 0)]
 
-            def predict_appearance(self, images):
+            def predict_appearance(self, images, *, before_run=None):
                 self.expected_batch = len(images)
+                if before_run:
+                    before_run()
                 return [SimpleNamespace(speed={}, marker=int(frame[0, 0, 0])) for frame in images], 120
 
             def apply_appearance(self, frame, result, _elapsed, *, shared):
@@ -382,20 +384,22 @@ class PostgresTests(unittest.TestCase):
                           YOLO_TENSORRT_FP16=1, REID_TENSORRT_FP16=1, CHECKPOINT_INTERVAL_SEC=1000)
             self.source_key = configuration_key(cfg)
             options = dict(onnx_audit_dir=root, onnx_cache_root=root, onnx_cache_guard=lambda: None)
-            run(cfg, **options, yolo_batch=4)
+            run(cfg, **options, yolo_batch=4, read_ahead=True)
             baseline, events = checkpoint(cfg.STATE_PATH), result_rows()
             self.assertTrue(events)
             self.tearDown()
             cfg = replace(cfg, STATE_PATH=str(root / 'batch.sqlite3'))
             Detector.fail_once = True
             with self.assertRaisesRegex(RuntimeError, 'inside batch'):
-                run(cfg, **options, yolo_batch=4, read_ahead=True)
+                run(cfg, **options, yolo_batch=4, read_ahead=True, read_ahead_start='inference')
             self.assertGreaterEqual(Reader.read_until, 4)
             self.assertEqual(checkpoint(cfg.STATE_PATH)['next_frame'], 1)
             profile = ArchiveProfile(root / 'windows.jsonl')
-            run(cfg, **options, yolo_batch=4, profile=profile, read_ahead=True)
+            run(cfg, **options, yolo_batch=4, profile=profile, read_ahead=True, read_ahead_start='inference')
             measured = profile.finish()
             self.assertEqual((measured['frames'], measured['warmup_frames']), (5, 1))
+            self.assertEqual([measured['counts'][key] for key in ('reader_grants', 'reader_granted_frames',
+                                                                 'yolo_session_runs', 'yolo_session_frames')], [3, 6, 3, 6])
             self.assertEqual({key: measured['read_ahead'][key] for key in ('read', 'transferred', 'applied')},
                              {'read': 6, 'transferred': 6, 'applied': 5})
             self.assertEqual(checkpoint(cfg.STATE_PATH), baseline)

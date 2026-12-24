@@ -236,6 +236,11 @@ def write_batch(output, jobs, state, db, revision, *, require_profile=False, pro
             summary.update(yolo_batch=4, yolo_probe_seconds=probe_seconds)
         if read_ahead:
             summary['read_ahead'] = True
+            modes = {attempt['settings']['read_ahead_start'] for report in reports for attempt in report['attempts']
+                     if attempt.get('settings', {}).get('read_ahead') is True and
+                     attempt['settings'].get('read_ahead_start') in ('early', 'inference')}
+            if modes:
+                summary['read_ahead_start'] = next(iter(modes)) if len(modes) == 1 else 'mixed'
         add(archive, 'summary.json', encode(summary))
         add(archive, 'jobs.json', encode(reports))
         add(archive, 'checkpoints.json', encode([dict(job=row['id'], **row['checkpoint']) for row in reports]))

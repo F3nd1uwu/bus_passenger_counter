@@ -20,6 +20,14 @@ def archive_read_ahead(value, yolo_batch, decoder):
     return enabled
 
 
+def archive_read_ahead_start(value, enabled):
+    if value not in ('early', 'inference'):
+        raise ValueError('ARCHIVE_READ_AHEAD_START must be early or inference')
+    if value == 'inference' and not enabled:
+        raise ValueError('ARCHIVE_READ_AHEAD_START=inference requires ARCHIVE_READ_AHEAD=1')
+    return value
+
+
 def align_packet(reader, packet, cursor, resume_pts, align):
     warmup = (packet.media_seconds <= resume_pts + 1e-7 if resume_pts is not None else packet.index < cursor)
     if align and not warmup:

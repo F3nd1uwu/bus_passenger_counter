@@ -313,7 +313,7 @@ bash -ec '
    cd /opt/bus-passenger-counter
    bash -e <<'BASH'
    test "$(git branch --show-current)" = server
-   docker compose exec -T archive_scheduler python -c 'import json,time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); age=time.time()-s["updated"]; print(s, "age_s", round(age,1)); raise SystemExit(s["active"] != 0 or not 0 <= age < 30)'
+   docker compose exec -T archive_scheduler python -c 'import json,time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); age=time.time()-s["updated"]; print(s, "age_s", round(age,1)); raise SystemExit(s["active"] != 0 or not 0 <= age < 30)' </dev/null
    docker compose stop archive_scheduler
    git pull --ff-only origin server
    python3 -m tools.verify_release
@@ -389,7 +389,7 @@ bash -ec '
    bash -e <<'BASH'
    backup=$(cat /root/bus-counter-yolo-batch4-env.path)
    test -f "$backup"
-   docker compose exec -T archive_scheduler python -c 'import json,time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); age=time.time()-s["updated"]; print(s, "age_s", round(age,1)); raise SystemExit(s["active"] != 0 or not 0 <= age < 30)'
+   docker compose exec -T archive_scheduler python -c 'import json,time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); age=time.time()-s["updated"]; print(s, "age_s", round(age,1)); raise SystemExit(s["active"] != 0 or not 0 <= age < 30)' </dev/null
    docker compose stop archive_scheduler web
    cp -p "$backup" .env
    ARCHIVE_YOLO_BATCH=1 python3 -m tools.prepare_archive_web_release
@@ -419,6 +419,27 @@ ARCHIVE_READ_AHEAD=0 ARCHIVE_YOLO_BATCH=4 python3 -m tools.prepare_archive_web_r
 ```
 
 Режим без предварительного чтения использует тот же кеш Batch 4, прежние тома кабинета и прежнюю резервную копию окружения. Тома опыта сохраняются.
+
+### Запуск предварительного чтения на входе в инференс YOLO
+
+`ARCHIVE_READ_AHEAD_START=early` сохраняет порядок предыдущего замера. `inference` доступен с архивным NVDEC, Batch 4 и `ARCHIVE_READ_AHEAD=1`. Декодер получает разрешение прочитать следующий пакет после проверки подготовленного тензора, перед вызовом ONNX Runtime. Время выдачи разрешения входит в таймер инференса YOLO. Счётчики `reader_grants` и `reader_granted_frames` сравниваются с `yolo_session_runs` и `yolo_session_frames`. Они включают пакеты восстановления с контрольной точки. Прогрев и проба не выдают разрешений.
+
+Следуйте порядку Batch 4. В блоке обновления после проверки `active=0`, остановки, `git pull --ff-only origin server` и проверки релиза замените сохранение окружения и подготовку на:
+
+```bash
+backup=$(mktemp .env.before-read-ahead-inference.XXXXXX)
+cat .env > "$backup"
+printf '%s\n' "$backup" > /root/bus-counter-read-ahead-inference-env.path
+ARCHIVE_READ_AHEAD_START=inference ARCHIVE_READ_AHEAD=1 ARCHIVE_YOLO_BATCH=4 ARCHIVE_PROFILE=1 python3 -m tools.prepare_archive_web_release --fresh
+```
+
+При проверке движков ожидаются `"reused": true` и тот же ключ `b09af541…`. После загрузки, READY и штатной пробы проверьте `"read_ahead_start": "inference"` в статусе диспетчера. Уникальный архив `/root/a2000-read-ahead-inference-XXXXXX.tar.gz` создаётся той же командой `export_archive_three --require-profile`. В `summary.json` проверьте `complete`, `profile_complete`, `read_ahead_start` и 1 065 908 кадров.
+
+Для возврата после экспорта используйте блок восстановления Batch 4 с путём `/root/bus-counter-read-ahead-inference-env.path`, подставив:
+
+```bash
+ARCHIVE_READ_AHEAD_START=early ARCHIVE_READ_AHEAD=1 ARCHIVE_YOLO_BATCH=4 python3 -m tools.prepare_archive_web_release
+```
 
 ### Обновление с сохранением БД
 

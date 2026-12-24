@@ -78,6 +78,11 @@ def prepare(live, staged, *, fresh=False):
         if read_ahead not in ('0', '1'):
             raise ValueError('Use ARCHIVE_READ_AHEAD=0 or ARCHIVE_READ_AHEAD=1')
         updates['ARCHIVE_READ_AHEAD'] = read_ahead
+    read_ahead_start = os.environ.get('ARCHIVE_READ_AHEAD_START')
+    if read_ahead_start is not None:
+        if read_ahead_start not in ('early', 'inference'):
+            raise ValueError('Use ARCHIVE_READ_AHEAD_START=early or ARCHIVE_READ_AHEAD_START=inference')
+        updates['ARCHIVE_READ_AHEAD_START'] = read_ahead_start
     if fresh:
         reset_id = datetime.now(timezone.utc).strftime('bus-counter-reset-%Y%m%dT%H%M%S%fZ').lower()
         updates.update(ARCHIVE_RESET_ID=reset_id, ARCHIVE_TENSORRT_MAX_WORKERS='3', ARCHIVE_THREADS_PER_WORKER='1',
@@ -104,6 +109,10 @@ def prepare(live, staged, *, fresh=False):
         if effective.get('ARCHIVE_READ_AHEAD') == '1' and (
                 effective.get('ARCHIVE_YOLO_BATCH'), effective.get('ARCHIVE_VIDEO_DECODE_BACKEND')) != ('4', 'nvdec'):
             raise ValueError('ARCHIVE_READ_AHEAD=1 requires NVDEC and ARCHIVE_YOLO_BATCH=4')
+        if read_ahead_start is not None and effective.get('ARCHIVE_READ_AHEAD_START') != read_ahead_start:
+            raise ValueError('The Compose override did not apply ARCHIVE_READ_AHEAD_START')
+        if effective.get('ARCHIVE_READ_AHEAD_START') == 'inference' and effective.get('ARCHIVE_READ_AHEAD') != '1':
+            raise ValueError('ARCHIVE_READ_AHEAD_START=inference requires ARCHIVE_READ_AHEAD=1')
     except BaseException:
         if previous is None:
             env_path.unlink()

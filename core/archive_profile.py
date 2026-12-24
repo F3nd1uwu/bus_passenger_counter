@@ -28,7 +28,8 @@ STAGES = frozenset(PARENTS) | set(PARALLEL_STAGES) | {child for children in PARE
     'worker_setup', 'recipe', 'clock_segment_fit', 'reader_wait_data',
 }
 COUNTS = {'detections', 'requested_crops', 'valid_crops', 'empty_reid_calls', 'clock_frames_read',
-          'clock_frames_recognized', 'clock_frames_accepted', 'clock_fallback_reads', 'clock_cached_observations'}
+          'clock_frames_recognized', 'clock_frames_accepted', 'clock_fallback_reads', 'clock_cached_observations',
+          'reader_grants', 'reader_granted_frames', 'yolo_session_runs', 'yolo_session_frames'}
 DETAILS = {'queue_wait_ns', 'spawn_to_worker_ns', 'first_frame_ns', 'first_1000_frames_ns',
            'resume_count', 'clock_source', 'clock_media_fallback', 'clock_estimated_ranges'}
 PHASES = {'startup', 'clock', 'count_setup', 'count', 'finalize', 'delivery'}

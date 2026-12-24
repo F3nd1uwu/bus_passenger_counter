@@ -183,6 +183,9 @@ def profiles_for(root, report):
             ('release', 'capacity', 'cpu_budget', 'cpu_max', 'memory_max', 'threads', 'profile', 'inference',
              'decoder', 'frame_stride', 'yolo_fp16', 'reid_fp16', 'profiling', 'yolo_batch', 'read_ahead')
             if key in raw['settings']}
+        mode = raw['settings'].get('read_ahead_start')
+        if mode in ('early', 'inference'):
+            attempt['settings']['read_ahead_start'] = mode
         if attempt['settings'].get('yolo_batch') == 4 and raw.get('stage') != 'clock':
             outcome = read(path.parent / 'result.json').get('outcome')
             session = attempt.get('yolo_summary', {})
@@ -198,6 +201,20 @@ def profiles_for(root, report):
                 if not (0 <= decoded - transferred <= maximum_read_ahead
                         and 0 <= transferred - applied <= maximum_read_ahead):
                     issues.append(f'{marker}: read-ahead counters do not cover applied and replayed frames')
+                if mode in ('early', 'inference'):
+                    counters = attempt['counts']
+                    allowance = int(outcome != 'succeeded')
+                    grant_allowance = allowance if mode == 'early' else 0
+                    for unit, tally, grants, entered, limit in (
+                            ('packets', 'runs', 'reader_grants', 'yolo_session_runs', 1),
+                            ('frames', 'frames', 'reader_granted_frames', 'yolo_session_frames', DEPTH)):
+                        completed = sum(part[tally] for part in session.values())
+                        started = counters.get(entered, 0)
+                        if not (0 <= started-completed <= allowance*limit
+                                and 0 <= counters.get(grants, 0)-started <= grant_allowance*limit):
+                            issues.append(f'{marker}: read-ahead grants do not match YOLO {unit}')
+                elif mode is not None:
+                    issues.append(f'{marker}: invalid read-ahead start mode')
         attempts.append(attempt)
         windows.extend(rows)
         ranges.extend(coverage)
