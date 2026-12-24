@@ -5,6 +5,7 @@ import json
 import tempfile
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
@@ -123,7 +124,8 @@ class QueueTests(TestCase):
                 self.assertNotIn(b'private-lease-token', data)
             for job in selected:
                 path = root / str(job.pk) / 'private-lease-token'
-                protocol.write(path / 'attempt.json', dict(run=1, stage='count', settings=dict(profiling=True, yolo_batch=4)))
+                protocol.write(path / 'attempt.json', dict(run=1, stage='count',
+                               settings=dict(profiling=True, yolo_batch=4, read_ahead=True)))
                 (path / 'profile-windows.jsonl').unlink()
                 profile = ArchiveProfile(path / 'profile-windows.jsonl')
                 profile.details['resume_count'] = 0
@@ -132,6 +134,9 @@ class QueueTests(TestCase):
                     profile.yolo_batch(4, 'full', False, 120, {})
                     for frame in range(start, start+4):
                         profile.frame(frame, frame, profile.started, 0, {'yolo': (0, 30)})
+                profile.read_ahead = SimpleNamespace(take_stats=lambda: (
+                    {'reader_read': (12, 120), 'reader_wait_data': (1, 10)},
+                    {'read': 12, 'transferred': 12, 'max_depth': 4}))
                 protocol.write(path / 'profile.json', profile.finish())
             complete, archive = make_archive(require_profile=True)
             with archive:
@@ -150,12 +155,14 @@ class QueueTests(TestCase):
                 self.assertTrue(complete)
                 summary = json.load(archive.extractfile('summary.json'))
                 self.assertTrue(summary['profile_complete'])
+                self.assertTrue(summary['read_ahead'])
                 self.assertEqual(summary['yolo_probe_seconds'], .1)
                 probe = json.load(archive.extractfile('yolo_batch_probe.json'))
                 self.assertIn('No people', probe['limitation'])
                 self.assertNotIn('private', probe)
                 profiles = json.load(archive.extractfile('profile.json'))['jobs']
                 self.assertEqual([job['yolo_summary']['count']['runs'] for job in profiles], [3, 3, 3])
+                self.assertEqual([job['read_ahead']['applied'] for job in profiles], [12, 12, 12])
 
     def test_scheduler_records_cpu_and_gpu_with_current_job_progress(self):
         from .scheduler import Scheduler

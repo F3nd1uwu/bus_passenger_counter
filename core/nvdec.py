@@ -21,6 +21,7 @@ class NvdecCapture:
     def __init__(self, source):
         self.source = str(source)
         self.container = None
+        self.cancel_read = None
         self._open()
 
     def _open(self):
@@ -89,6 +90,8 @@ class NvdecCapture:
         return True
 
     def grab(self):
+        if self.cancel_read is not None and self.cancel_read():
+            raise InterruptedError('NVDEC read cancelled')
         self.frame = None
         try:
             frame = next(self.frames, None)

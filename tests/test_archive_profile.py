@@ -3,12 +3,40 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+from types import SimpleNamespace
 
 from core.archive_profile import ArchiveProfile
 from web.portal.archive_profile_export import attempt_profile, profiles_for
 
 
 class ArchiveProfileTests(unittest.TestCase):
+    def test_prefetch_timing_is_parallel_and_windows_reconcile(self):
+        samples = iter([
+            ({'reader_read': (4, 90), 'video_open_and_seek': (1, 25), 'reader_copy': (4, 30),
+              'reader_wait_full': (1, 20), 'reader_wait_data': (1, 15)},
+             {'read': 4, 'transferred': 2, 'max_depth': 4}),
+            ({'reader_wait_data': (1, 5)}, {'transferred': 2, 'max_depth': 2}),
+        ])
+        ns = [0]
+        with TemporaryDirectory() as work, patch('core.archive_profile.perf_counter_ns', side_effect=lambda: ns[0]):
+            path = Path(work) / 'profile-windows.jsonl'
+            profile = ArchiveProfile(path)
+            profile.phase = 'count'
+            profile.read_ahead = SimpleNamespace(take_stats=lambda: next(samples))
+            profile.details['resume_count'] = 0
+            for i in range(4):
+                profile.frame(i, i, 0, 0, {})
+                if i == 1:
+                    ns[0] = 100
+                    profile.flush()
+            ns[0] = 200
+            path.with_name('profile.json').write_text(json.dumps(profile.finish()))
+            attempt, rows, coverage = attempt_profile(path, dict(job=1, attempt=1))
+            self.assertEqual(coverage, [(0, 2), (2, 4)])
+            self.assertEqual([row['remainder_ns'] for row in rows], [85, 95])
+            self.assertEqual(rows[0]['stages']['reader_read'], [4, 90])
+            self.assertNotIn('reader_read', rows[0]['exclusive_ns'])
+            self.assertEqual(attempt['read_ahead'], {'read': 4, 'transferred': 4, 'applied': 4, 'max_depth': 4})
     def test_nested_windows_and_final_partial_window(self):
         ns = [0]
         with TemporaryDirectory() as work, patch('core.archive_profile.perf_counter_ns', side_effect=lambda: ns[0]):

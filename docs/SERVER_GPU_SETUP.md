@@ -397,6 +397,29 @@ bash -ec '
    BASH
    ```
 
+### Предварительное чтение NVDEC для YOLO Batch 4
+
+Для этого опыта используйте порядок из раздела «Пакет YOLO из четырёх кадров на A2000». В шаге обновления сохраните текущий `.env` в отдельную копию и добавьте третий флаг:
+
+```bash
+backup=$(mktemp .env.before-read-ahead.XXXXXX)
+cat .env > "$backup"
+printf '%s\n' "$backup" > /root/bus-counter-read-ahead-env.path
+ARCHIVE_READ_AHEAD=1 ARCHIVE_YOLO_BATCH=4 ARCHIVE_PROFILE=1 python3 -m tools.prepare_archive_web_release --fresh
+```
+
+Сборка, загрузка трёх видео и проба остаются в том же порядке. В отчёте прогрева проверьте `"reused": true` и прежний ключ поколения Batch 4. Для сравнения с историческим прогоном `9f7d493` ключ начинается на `b09af541`. Карты времени строятся в новых томах. После READY и пробы запустите диспетчер и проверьте `capacity=3`, `yolo_batch=4`, `profiling=true` и `read_ahead=true`.
+
+Выгрузите `export_archive_three --require-profile` под уникальным именем `/root/a2000-read-ahead-XXXXXX.tar.gz`. Ожидаются `complete=true`, `profile_complete=true`, `read_ahead=true` и 1 065 908 кадров. `profile.json` сводит счётчики по трём заданиям, а `profile_windows.jsonl` содержит окна. `read` и `transferred` включают кадры восстановления. `applied` считает только применённые кадры основного прохода. `max_depth` ограничена четырьмя кадрами, включая формируемый пакет. `reader_read`, `video_open_and_seek`, `reader_copy` и `reader_wait_full` относятся к читающему потоку и исключены из суммы последовательных этапов. `reader_wait_data` показывает ожидание основным потоком. Длительности читающего потока относятся к окну, в котором соответствующая операция завершилась.
+
+Для возврата к прежнему кабинету после экспорта выполните шаг возврата из раздела Batch 4 с путём `/root/bus-counter-read-ahead-env.path`, заменив строку подготовки на:
+
+```bash
+ARCHIVE_READ_AHEAD=0 ARCHIVE_YOLO_BATCH=4 python3 -m tools.prepare_archive_web_release
+```
+
+Режим без предварительного чтения использует тот же кеш Batch 4, прежние тома кабинета и прежнюю резервную копию окружения. Тома опыта сохраняются.
+
 ### Обновление с сохранением БД
 
 Дождитесь `active=0` и сохраните PostgreSQL, служебную SQLite и приватные файлы окружения. Сохраняйте исходное имя проекта, список слоёв Compose, тома и сертификаты Caddy. В Git-каталоге ветки `server` используйте `git pull --ff-only origin server`. Для установки без `.git` скачайте и проверьте релиз в отдельном каталоге, затем перенесите в рабочий каталог файлы из `git archive`. Проверьте рабочую копию командой `python3 -m tools.verify_release`.

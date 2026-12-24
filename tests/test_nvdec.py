@@ -56,6 +56,15 @@ class NvdecTests(unittest.TestCase):
             capture.read()
         self.reformatter.reformat.assert_not_called()
 
+    def test_prefetch_can_cancel_a_resume_seek_between_frames(self):
+        capture = NvdecCapture("recording.mp4")
+        self.addCleanup(capture.release)
+        capture.cancel_read = lambda: capture.next_index == 1
+        with self.assertRaisesRegex(InterruptedError, "NVDEC read cancelled"):
+            capture.set(cv2.CAP_PROP_POS_FRAMES, 3)
+        self.assertEqual(capture.next_index, 1)
+        self.reformatter.reformat.assert_not_called()
+
     def test_incompatible_primary_stream_releases_container(self):
         self.stream.codec_context.is_hwaccel = False
         with self.assertRaisesRegex(NvdecError, "primary video stream"):

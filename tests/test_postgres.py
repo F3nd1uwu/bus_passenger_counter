@@ -382,20 +382,22 @@ class PostgresTests(unittest.TestCase):
                           YOLO_TENSORRT_FP16=1, REID_TENSORRT_FP16=1, CHECKPOINT_INTERVAL_SEC=1000)
             self.source_key = configuration_key(cfg)
             options = dict(onnx_audit_dir=root, onnx_cache_root=root, onnx_cache_guard=lambda: None)
-            run(cfg, **options)
+            run(cfg, **options, yolo_batch=4)
             baseline, events = checkpoint(cfg.STATE_PATH), result_rows()
             self.assertTrue(events)
             self.tearDown()
             cfg = replace(cfg, STATE_PATH=str(root / 'batch.sqlite3'))
             Detector.fail_once = True
             with self.assertRaisesRegex(RuntimeError, 'inside batch'):
-                run(cfg, **options, yolo_batch=4)
-            self.assertEqual(Reader.read_until, 4)
+                run(cfg, **options, yolo_batch=4, read_ahead=True)
+            self.assertGreaterEqual(Reader.read_until, 4)
             self.assertEqual(checkpoint(cfg.STATE_PATH)['next_frame'], 1)
             profile = ArchiveProfile(root / 'windows.jsonl')
-            run(cfg, **options, yolo_batch=4, profile=profile)
+            run(cfg, **options, yolo_batch=4, profile=profile, read_ahead=True)
             measured = profile.finish()
             self.assertEqual((measured['frames'], measured['warmup_frames']), (5, 1))
+            self.assertEqual({key: measured['read_ahead'][key] for key in ('read', 'transferred', 'applied')},
+                             {'read': 6, 'transferred': 6, 'applied': 5})
             self.assertEqual(checkpoint(cfg.STATE_PATH), baseline)
             self.assertEqual(result_rows(), events)
 

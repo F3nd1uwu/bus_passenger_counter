@@ -1,7 +1,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Event
+from threading import Event, get_ident
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock
@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import numpy as np
 
 from core.archive_profile import ArchiveProfile, direct
+from core.archive_read_ahead import ReadAhead
 from core.service import batched_packets
 from core.video_source import VideoFrame
 from core.yolo_batch import BatchSession, model_profile, verified_shapes
@@ -22,12 +23,129 @@ class BatchTests(unittest.TestCase):
             with self.subTest(tail=tail):
                 batches, output = self.consume(4+tail)
                 self.assertEqual(batches, [[0, 1, 2, 3], list(range(4, 4+tail))])
-                self.assertEqual(output, [(i, False, i) for i in range(4+tail)])
+                self.assertEqual(output, [(i, i, i, False, i) for i in range(4+tail)])
+                self.assertEqual(self.consume(4+tail, read_ahead=True), (batches, output))
 
     def test_resume_cursor_and_time_cut_split_batches(self):
         batches, output = self.consume(9, cut=5, cursor=5, resume_pts=2, skew=-2)
         self.assertEqual(batches, [[0, 1, 2], [3, 4], [5, 6, 7, 8]])
-        self.assertEqual(output, [(i-2, True, i) for i in range(3)] + [(i+2, False, i) for i in range(3, 9)])
+        self.assertEqual(output, [(i-2, i, i, True, i) for i in range(3)] +
+                         [(i+2, i, i, False, i) for i in range(3, 9)])
+        self.assertEqual(self.consume(9, cut=5, cursor=5, resume_pts=2, skew=-2, read_ahead=True), (batches, output))
+
+    def test_prefetch_preserves_shape_and_timestamp_discontinuities(self):
+        def factory():
+            source = self.reader(7, cut=5)
+            read = source.read
+            def change_shape():
+                packet = read()
+                if packet is not None and packet.index >= 3:
+                    packet.image = packet.image[:2]
+                return packet
+            source.read = change_shape
+            return source
+        batches = []
+        def infer(images):
+            batches.append((len(images), images[0].shape))
+            return images, 0
+        stop = Event()
+        reader = ReadAhead(factory, stop, 0, None, False, profiling=False)
+        try:
+            packets = batched_packets(reader, SimpleNamespace(predict_appearance=infer), stop, direct,
+                                      None, 0, None, False, None, read_ahead=True)
+            self.assertEqual([p[0].timestamp for p in packets if p is not None], list(range(7)))
+            self.assertEqual(batches, [(3, (4, 4, 3)), (2, (2, 4, 3)), (2, (2, 4, 3))])
+        finally:
+            reader.close()
+
+    def test_prefetch_overlaps_inference_and_closes_full_queue_on_consumer_failure(self):
+        ahead_ready = Event()
+        owner_calls = []
+        main = get_ident()
+        maximum = []
+        def factory():
+            owner_calls.append(get_ident())
+            source = self.reader(20)
+            read = source.read
+            def observed_read():
+                owner_calls.append(get_ident())
+                packet = read()
+                if packet.index == 7:
+                    ahead_ready.set()
+                return packet
+            source.read = observed_read
+            source.close = lambda: owner_calls.append(get_ident())
+            return source
+        stop = Event()
+        reader = ReadAhead(factory, stop, 0, None, False, profiling=True)
+        def infer(images):
+            self.assertEqual(get_ident(), main)
+            self.assertTrue(ahead_ready.wait(2))
+            self.assertEqual([int(im[0, 0, 0]) for im in images], [0, 1, 2, 3])
+            with reader.condition:
+                maximum.append(reader.depth)
+            raise RuntimeError('consumer failure')
+        try:
+            packets = batched_packets(reader, SimpleNamespace(predict_appearance=infer), stop, direct,
+                                      None, 0, None, False, None, read_ahead=True)
+            with self.assertRaisesRegex(RuntimeError, 'consumer failure'):
+                next(packets)
+        finally:
+            reader.close()
+        self.assertFalse(reader.thread.is_alive())
+        self.assertEqual(len(set(owner_calls)), 1)
+        self.assertNotEqual(owner_calls[0], main)
+        self.assertEqual(maximum, [4])
+        _, counts = reader.take_stats()
+        self.assertEqual((counts['read'], counts['transferred'], counts['max_depth']), (8, 4, 4))
+
+    def test_decoder_failure_is_ordered_after_buffered_frames(self):
+        def factory():
+            source = self.reader(10)
+            read = source.read
+            def fail():
+                if source.index == 3:
+                    raise ValueError('decode failure')
+                return read()
+            source.read = fail
+            return source
+        reader = ReadAhead(factory, Event(), 0, None, False, profiling=True)
+        try:
+            self.assertEqual([reader.take()[0].index for _ in range(3)], [0, 1, 2])
+            with self.assertRaisesRegex(ValueError, 'decode failure'):
+                reader.take()
+        finally:
+            reader.close()
+        self.assertFalse(reader.thread.is_alive())
+        self.assertFalse(reader.eof)
+
+    def test_cancel_empty_queue_wakes_consumer_and_stops_owner(self):
+        from threading import Thread
+
+        entered = Event()
+        release = Event()
+        returned = []
+        stop = Event()
+        def factory():
+            source = self.reader(1)
+            def read():
+                entered.set()
+                release.wait(2)
+                return None
+            source.read = read
+            return source
+        reader = ReadAhead(factory, stop, 0, None, False, profiling=True)
+        consumer = Thread(target=lambda: returned.append(reader.take()), daemon=True)
+        try:
+            self.assertTrue(entered.wait(2))
+            consumer.start()
+            stop.set()
+            consumer.join(1)
+            self.assertEqual([entry[0] for entry in returned], [None])
+        finally:
+            release.set()
+            reader.close()
+        self.assertFalse(reader.thread.is_alive())
 
     def test_cancel_during_inference_keeps_prefetched_frames_unapplied(self):
         stop = Event()
@@ -43,7 +161,7 @@ class BatchTests(unittest.TestCase):
     @staticmethod
     def reader(count, cut=None, skew=0):
         buffer = np.zeros((4, 4, 3), dtype=np.uint8)
-        reader = SimpleNamespace(index=skew, eof=False)
+        reader = SimpleNamespace(index=skew, eof=False, total_frames=count, close=lambda: None)
         start = iter(range(count))
 
         def read():
@@ -58,15 +176,24 @@ class BatchTests(unittest.TestCase):
         reader.read = read
         return reader
 
-    def consume(self, count, cut=None, cursor=0, resume_pts=None, skew=0):
+    def consume(self, count, cut=None, cursor=0, resume_pts=None, skew=0, read_ahead=False):
         batches = []
         def infer(images):
             values = [int(image[0, 0, 0]) for image in images]
             batches.append(values)
             return values, 0
-        packets = batched_packets(self.reader(count, cut, skew), SimpleNamespace(predict_appearance=infer), Event(),
-                                  direct, None, cursor, resume_pts, bool(skew), None)
-        return batches, [(p[0].index, p[1], p[2]) for p in packets if p is not None]
+        stop = Event()
+        def source():
+            return self.reader(count, cut, skew)
+        reader = (ReadAhead(source, stop, cursor, resume_pts, bool(skew), profiling=False)
+                  if read_ahead else source())
+        try:
+            packets = batched_packets(reader, SimpleNamespace(predict_appearance=infer), stop, direct, None, cursor,
+                                      resume_pts, bool(skew), None, read_ahead=read_ahead)
+            return batches, [(p[0].index, p[0].timestamp, p[0].media_seconds, p[1], p[2])
+                             for p in packets if p is not None]
+        finally:
+            reader.close()
 
     def test_session_validates_real_input_instead_of_ultralytics_request(self):
         image = SimpleNamespace(name='images', type='tensor(float)', shape=['batch', 3, 'h', 'w'])

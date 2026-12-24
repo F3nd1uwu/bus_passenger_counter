@@ -62,6 +62,9 @@ class Scheduler:
         validate_archive_batch(self.yolo_batch, self.profile, self.backend, self.inference_backend,
                                self.video_decode_backend, os.environ.get('FRAME_STRIDE', '1'),
                                os.environ.get('YOLO_TENSORRT_FP16', '0'), os.environ.get('REID_TENSORRT_FP16', '0'))
+        from core.archive_read_ahead import archive_read_ahead
+        self.read_ahead = archive_read_ahead(os.environ.get('ARCHIVE_READ_AHEAD', '0'),
+                                            self.yolo_batch, self.video_decode_backend)
         self.active = {}
         self.stop = Event()
         self.last_cpu = cpu_times()
@@ -77,7 +80,7 @@ class Scheduler:
                     bus=job.bus_id_snapshot, camera=job.camera_id_snapshot,
                     threads=self.threads, profile=self.profile, backend=self.backend, clock_library=self.clock_library,
                     inference_backend=self.inference_backend, video_decode_backend=self.video_decode_backend,
-                    profiling=self.profiling, yolo_batch=self.yolo_batch,
+                    profiling=self.profiling, yolo_batch=self.yolo_batch, read_ahead=self.read_ahead,
                     queue_wait_ns=max(0, round((time.time()-job.available_at.timestamp())*1e9)),
                     spawn_ns=time.perf_counter_ns())
         if job.phase == 'preparing_clock':
@@ -94,7 +97,7 @@ class Scheduler:
                 capacity=min(self.max_workers, math.floor(self.cpu / self.threads)),
                 cpu_budget=self.cpu, cpu_max=read('/sys/fs/cgroup/cpu.max'),
                 memory_max=read('/sys/fs/cgroup/memory.max'), threads=self.threads,
-                profile=self.profile, profiling=self.profiling, yolo_batch=self.yolo_batch,
+                profile=self.profile, profiling=self.profiling, yolo_batch=self.yolo_batch, read_ahead=self.read_ahead,
                 inference=self.inference_backend, decoder=self.video_decode_backend,
                 frame_stride=os.environ.get('FRAME_STRIDE', '1'),
                 yolo_fp16=os.environ.get('YOLO_TENSORRT_FP16', '0'),
@@ -201,7 +204,7 @@ class Scheduler:
                 free_cpu -= self.threads
         protocol.write(settings.STATE_DIR / 'dispatcher.json', dict(updated=time.time(), active=len(self.active),
             capacity=min(self.max_workers, math.floor(self.cpu/self.threads)), available_memory_mb=round(available),
-            profiling=self.profiling, yolo_batch=self.yolo_batch))
+            profiling=self.profiling, yolo_batch=self.yolo_batch, read_ahead=self.read_ahead))
         if self.telemetry and self.active and time.monotonic() >= self.next_sample:
             self.next_sample = time.monotonic() + 30
             self.sample()

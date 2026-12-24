@@ -5,6 +5,8 @@ import logging
 from math import isfinite
 from time import perf_counter_ns, time
 
+from core.archive_read_ahead import COUNTERS as READ_AHEAD_COUNTERS, PARALLEL_STAGES
+
 
 VERSION = 1
 WINDOW_NS = 30_000_000_000
@@ -20,10 +22,10 @@ PARENTS = {
     'clock_prepare': ('clock_build', 'clock_library', 'source_sha256', 'clock_validate'),
     'clock_validate': ('clock_validate_sha256',),
 }
-STAGES = frozenset(PARENTS) | {child for children in PARENTS.values() for child in children} | {
+STAGES = frozenset(PARENTS) | set(PARALLEL_STAGES) | {child for children in PARENTS.values() for child in children} | {
     'model_load', 'counter_setup', 'restore', 'checkpoint_lookup', 'configuration_key', 'engine_update',
     'snapshot', 'store_save', 'synchronize', 'finalize', 'cleanup', 'delivery', 'cache_copy_verify', 'cache_verify',
-    'worker_setup', 'recipe', 'clock_segment_fit',
+    'worker_setup', 'recipe', 'clock_segment_fit', 'reader_wait_data',
 }
 COUNTS = {'detections', 'requested_crops', 'valid_crops', 'empty_reid_calls', 'clock_frames_read',
           'clock_frames_recognized', 'clock_frames_accepted', 'clock_fallback_reads', 'clock_cached_observations'}
@@ -52,6 +54,11 @@ def add_counts(total, values):
         total[key] = total.get(key, 0) + value
 
 
+def add_read_ahead(total, values):
+    add_counts(total, {key: values[key] for key in ('read', 'transferred', 'applied')})
+    total['max_depth'] = max(total.get('max_depth', 0), values['max_depth'])
+
+
 class ArchiveProfile:
     def __init__(self, path, *, interval_ns=WINDOW_NS):
         self.path = path
@@ -65,6 +72,8 @@ class ArchiveProfile:
         self.total_scenes = {}
         self.total_batches = {}
         self.total_yolo = {}
+        self.total_read_ahead = {}
+        self.read_ahead = None
         self.total_frames = self.total_warmup = self.windows = 0
         self.error = None
         self.reid = None
@@ -158,6 +167,14 @@ class ArchiveProfile:
                     value.clear()
                 else:
                     p[key] = 0
+        read_ahead = None
+        if self.read_ahead is not None:
+            stages, counts = self.read_ahead.take_stats()
+            if stages or counts or self.frames:
+                add_metrics(self.stages, stages)
+                read_ahead = {key: counts.get(key, 0) for key in READ_AHEAD_COUNTERS}
+                read_ahead['applied'] = self.frames
+                add_read_ahead(self.total_read_ahead, read_ahead)
         duration = now - self.window_start
         row = dict(phase=self.phase, start_ns=self.window_start-self.started, end_ns=now-self.started,
                    start_utc=self.wall+(self.window_start-self.started)/1e9, end_utc=self.wall+(now-self.started)/1e9,
@@ -167,6 +184,8 @@ class ArchiveProfile:
         if self.yolo:
             row['yolo_batches'] = self.yolo
             add_metrics(self.total_yolo, self.yolo)
+        if read_ahead is not None:
+            row['read_ahead'] = read_ahead
         add_metrics(self.totals, self.stages)
         add_counts(self.total_counts, self.counts)
         add_groups(self.total_scenes, self.scenes, add_metrics)
@@ -191,4 +210,6 @@ class ArchiveProfile:
                      reid_batches=self.total_batches, details=self.details, error=self.error)
         if self.total_yolo:
             total['yolo_batches'] = self.total_yolo
+        if self.total_read_ahead:
+            total['read_ahead'] = self.total_read_ahead
         return total

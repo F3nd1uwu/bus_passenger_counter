@@ -17,6 +17,7 @@ import psycopg2
 
 from core.camera_clock import ClockMap, write_json_atomic
 from core.archive_profile import direct
+from core.archive_read_ahead import DEPTH, ReadAhead, align_packet, archive_read_ahead
 from core.counter_engine import PassengerCounterEngine
 from core.detector import PersonDetector
 from core.preview_player import PreviewPlayer
@@ -151,7 +152,7 @@ def synchronize(store, db):
             return
 
 
-def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts, align, max_frames):
+def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts, align, max_frames, *, read_ahead=False):
     pending = []
     counted = 0
 
@@ -159,6 +160,8 @@ def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts
         size = len(pending)
         if stop.is_set() or not size:
             return
+        if read_ahead:
+            reader.consume(size)
         results, elapsed = detector.predict_appearance([entry[0].image for entry in pending])
         if profile:
             profile.yolo_batch(size, reason, pending[0][1], elapsed, results[0].speed)
@@ -171,22 +174,22 @@ def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts
         pending.clear()
 
     while not stop.is_set():
-        started = time.perf_counter_ns() if profile else 0
-        packet = measure('reader_read', reader.read)
+        if read_ahead:
+            packet, warmup, read_ns = reader.take()
+        else:
+            started = time.perf_counter_ns() if profile else 0
+            packet = measure('reader_read', reader.read)
+            if packet is not None:
+                warmup, align = align_packet(reader, packet, cursor, resume_pts, align)
+                # A decoder may reuse its host buffer on the very next read.
+                packet.image = packet.image.copy()
+            read_ns = time.perf_counter_ns() - started if profile else 0
         if packet is None:
             yield from infer('eof' if reader.eof else 'read_gap')
             yield None
             if reader.eof:
                 return
             continue
-        warmup = (packet.media_seconds <= resume_pts + 1e-7 if resume_pts is not None else packet.index < cursor)
-        if align and not warmup:
-            packet.index = cursor
-            reader.index = cursor + 1
-            align = False
-        # A decoder may reuse its host buffer on the very next read.
-        packet.image = packet.image.copy()
-        read_ns = time.perf_counter_ns() - started if profile else 0
         if pending:
             if warmup != pending[0][1]:
                 yield from infer('resume')
@@ -196,7 +199,7 @@ def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts
                 yield from infer('shape')
         pending.append((packet, warmup, read_ns))
         counted += not warmup
-        if len(pending) == 4:
+        if len(pending) == DEPTH:
             yield from infer('full')
         if max_frames is not None and counted >= max_frames:
             yield from infer('limit')
@@ -205,8 +208,9 @@ def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts
 
 def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None, onnx_cache_root=None,
-        onnx_cache_guard=None, on_first_frame=None, profile=None, yolo_batch=1):
+        onnx_cache_guard=None, on_first_frame=None, profile=None, yolo_batch=1, read_ahead=False):
     cfg.validate()
+    read_ahead = archive_read_ahead(read_ahead, yolo_batch, cfg.VIDEO_DECODE_BACKEND)
     if yolo_batch not in (1, 4) or (yolo_batch == 4 and (
             preview or detection_only or not onnx_cache_guard or not cfg.REID_TENSORRT_FP16
             or not cfg.YOLO_TENSORRT_FP16 or cfg.TRACKING_MODE != 'appearance'
@@ -269,6 +273,7 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         log.warning("Experimental child filter enabled: visual age is approximate; unknown passengers count")
     engine = None if detection_only else measure('counter_setup', PassengerCounterEngine, cfg)
     store = db = reader = writer = None
+    reader_closed = False
     stop = Event()
     previous_handlers = {}
     for sig in (signal.SIGINT, signal.SIGTERM):
@@ -345,12 +350,21 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                     align_resume_cursor = True
                 log.info("Restored checkpoint revision %s; queued events %s", saved["revision"], store.pending_count())
         resume_at = max(0, next_frame - cfg.REPLAY_FRAMES) if kind == "file" and not preview else next_frame
-        reader = VideoSource(cfg, start=start, resume_frame=resume_at, stop=stop, clock_map=clock_map)
+        if read_ahead:
+            if profile:
+                profile.switch('count')
+            reader = ReadAhead(lambda: VideoSource(cfg, start=start, resume_frame=resume_at, stop=stop, clock_map=clock_map),
+                               stop, next_frame, resume_media_seconds, align_resume_cursor, profiling=profile is not None)
+            if profile:
+                profile.read_ahead = reader
+        else:
+            reader = VideoSource(cfg, start=start, resume_frame=resume_at, stop=stop, clock_map=clock_map)
+            if profile:
+                reader.archive_profile = profile
+                profile.switch('count')
         packets = (batched_packets(reader, detector, stop, measure, profile, next_frame,
-                                   resume_media_seconds, align_resume_cursor, max_frames) if yolo_batch == 4 else None)
-        if profile:
-            reader.archive_profile = profile
-            profile.switch('count')
+                                   resume_media_seconds, align_resume_cursor, max_frames,
+                                   read_ahead=read_ahead) if yolo_batch == 4 else None)
         last_sync = -float("inf")
         last_checkpoint = -float("inf")
         loop_started = time.monotonic()
@@ -503,6 +517,9 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                          packet.timestamp.isoformat(), cfg.TIME_SOURCE)
             if max_frames is not None and processed >= max_frames:
                 break
+        if read_ahead:
+            reader_closed = True
+            measure('cleanup', reader.close)
         if profile:
             profile.switch('finalize')
         if engine:
@@ -535,7 +552,7 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         # must leave the last consistent checkpoint + events intact.
         try:
             measure('cleanup', getattr(detector, 'close', lambda: None))
-            if reader:
+            if reader and not reader_closed:
                 measure('cleanup', reader.close)
             if writer:
                 writer.close()
