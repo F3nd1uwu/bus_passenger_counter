@@ -18,6 +18,9 @@ from core.yolo_batch import archive_yolo_batch, validate_archive_batch
 # The batch-1 graph adapter and OSNet session are cache-compatible with d46c51f.
 BATCH_ONE_DETECTOR = '334bed7b6945a1bee0ea6906a0e0d4f0a9c60ab03c79b8a7095bb9e946aea05b'
 BATCH_ONE_WARMER = 'becd31ea692e60f4531569b30b5a37c445a04f4197038c4e774db9288842ee3e'
+# The read-ahead callback changes host scheduling only. Keep the 7845414 engine identity.
+BATCH_FOUR_ADAPTER = 'ecfd7fc1555edc541440c6dd3dfc87224fc14256de1821309c48ab7bb8e7f2e7'
+BATCH_FOUR_DETECTOR = 'b392b7a68c2bb1f8a3b7ba64f46a6bc28971aafaf43849e012e01d6f90892f6c'
 
 
 class EngineCacheError(RuntimeError):
@@ -49,7 +52,7 @@ def fingerprint(cfg, yolo_batch=1):
                            BATCH_ONE_WARMER],
                   options=options)
     if yolo_batch == 4:
-        inputs['yolo_batch'] = [yolo_batch, digest(ROOT / 'core/yolo_batch.py'), digest(ROOT / 'core/detector.py')]
+        inputs['yolo_batch'] = [yolo_batch, BATCH_FOUR_ADAPTER, BATCH_FOUR_DETECTOR]
     if not gpu:
         raise EngineCacheError('TensorRT GPU not found')
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()

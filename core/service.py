@@ -17,7 +17,7 @@ import psycopg2
 
 from core.camera_clock import ClockMap, write_json_atomic
 from core.archive_profile import direct
-from core.archive_read_ahead import DEPTH, ReadAhead, align_packet, archive_read_ahead
+from core.archive_read_ahead import DEPTH, ReadAhead, align_packet, archive_read_ahead, archive_read_ahead_start
 from core.counter_engine import PassengerCounterEngine
 from core.detector import PersonDetector
 from core.preview_player import PreviewPlayer
@@ -152,7 +152,8 @@ def synchronize(store, db):
             return
 
 
-def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts, align, max_frames, *, read_ahead=False):
+def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts, align, max_frames, *,
+                    read_ahead=False, read_ahead_start='early'):
     pending = []
     counted = 0
 
@@ -160,9 +161,23 @@ def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts
         size = len(pending)
         if stop.is_set() or not size:
             return
-        if read_ahead:
+        def grant():
             reader.consume(size)
-        results, elapsed = detector.predict_appearance([entry[0].image for entry in pending])
+            if profile:
+                profile.counts.update(reader_grants=1, reader_granted_frames=size)
+
+        def begin_session():
+            if read_ahead_start == 'inference':
+                if stop.is_set():
+                    raise InterruptedError('Archive stopped before YOLO inference')
+                grant()
+            if profile:
+                profile.counts.update(yolo_session_runs=1, yolo_session_frames=size)
+
+        if read_ahead and read_ahead_start == 'early':
+            grant()
+        options = {'before_run': begin_session} if read_ahead and (profile or read_ahead_start == 'inference') else {}
+        results, elapsed = detector.predict_appearance([entry[0].image for entry in pending], **options)
         if profile:
             profile.yolo_batch(size, reason, pending[0][1], elapsed, results[0].speed)
         if stop.is_set():
@@ -208,9 +223,10 @@ def batched_packets(reader, detector, stop, measure, profile, cursor, resume_pts
 
 def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
         max_frames=None, start_frame=0, on_progress=None, onnx_audit_dir=None, onnx_cache_root=None,
-        onnx_cache_guard=None, on_first_frame=None, profile=None, yolo_batch=1, read_ahead=False):
+        onnx_cache_guard=None, on_first_frame=None, profile=None, yolo_batch=1, read_ahead=False, read_ahead_start='early'):
     cfg.validate()
     read_ahead = archive_read_ahead(read_ahead, yolo_batch, cfg.VIDEO_DECODE_BACKEND)
+    read_ahead_start = archive_read_ahead_start(read_ahead_start, read_ahead)
     if yolo_batch not in (1, 4) or (yolo_batch == 4 and (
             preview or detection_only or not onnx_cache_guard or not cfg.REID_TENSORRT_FP16
             or not cfg.YOLO_TENSORRT_FP16 or cfg.TRACKING_MODE != 'appearance'
@@ -364,7 +380,7 @@ def run(cfg, *, preview=False, detection_only=False, output=None, show=False,
                 profile.switch('count')
         packets = (batched_packets(reader, detector, stop, measure, profile, next_frame,
                                    resume_media_seconds, align_resume_cursor, max_frames,
-                                   read_ahead=read_ahead) if yolo_batch == 4 else None)
+                                   read_ahead=read_ahead, read_ahead_start=read_ahead_start) if yolo_batch == 4 else None)
         last_sync = -float("inf")
         last_checkpoint = -float("inf")
         loop_started = time.monotonic()

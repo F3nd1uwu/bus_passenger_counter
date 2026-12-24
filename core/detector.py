@@ -25,6 +25,7 @@ class PersonDetector:
         self.yolo_cache = yolo_cache
         self.yolo_batch = yolo_batch
         self.batch_session = None
+        self._before_batch_run = None
         if yolo_batch not in (1, 4) or (yolo_batch == 4 and (
                 not cfg.YOLO_TENSORRT_FP16 or cfg.TRACKING_MODE != 'appearance' or not yolo_cache)):
             raise ValueError('YOLO batch 4 requires an appearance detector with a TensorRT FP16 cache')
@@ -103,7 +104,7 @@ class PersonDetector:
                                    inference, profile_prefix=self.onnx_profile_prefix, **options)
             if self.yolo_batch == 4:
                 session = self.batch_session = BatchSession(session, shapes)
-                session.expect(self.expected_batch)
+                session.expect(self.expected_batch, self._before_batch_run)
             backend.session = session
         self._configured_backend = backend
 
@@ -195,15 +196,23 @@ class PersonDetector:
         results, elapsed = self.predict_appearance(frame)
         return self.apply_appearance(frame, results[0], elapsed)
 
-    def predict_appearance(self, source):
+    def predict_appearance(self, source, *, before_run=None):
         started = perf_counter_ns() if self.archive_profile or self.yolo_batch == 4 else None
+        if before_run is not None and self.yolo_batch != 4:
+            raise ValueError('The YOLO session callback requires archive Batch 4')
         if self.yolo_batch == 4:
             size = len(source) if isinstance(source, list) else 1
             self.expected_batch = size
+            self._before_batch_run = before_run
             if self.batch_session:
-                self.batch_session.expect(size)
-        results = self.model.predict(source, classes=[self.cfg.PERSON_CLASS_ID], conf=self.appearance_tracker.detection_floor,
-                                     imgsz=self.cfg.IMAGE_SIZE, device=self.cfg.DEVICE, verbose=False)
+                self.batch_session.expect(size, before_run)
+        try:
+            results = self.model.predict(source, classes=[self.cfg.PERSON_CLASS_ID], conf=self.appearance_tracker.detection_floor,
+                                         imgsz=self.cfg.IMAGE_SIZE, device=self.cfg.DEVICE, verbose=False)
+        finally:
+            self._before_batch_run = None
+            if self.batch_session is not None:
+                self.batch_session.before_run = None
         if self.yolo_batch == 4:
             if self.batch_session is None or self.batch_session.calls != 1 or len(results) != size:
                 raise RuntimeError(f'Expected exactly one YOLO TensorRT call for {size} frames')

@@ -13,7 +13,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from core.archive_profile import ArchiveProfile, direct
-from core.archive_read_ahead import archive_read_ahead
+from core.archive_read_ahead import archive_read_ahead, archive_read_ahead_start
 from core.yolo_batch import archive_yolo_batch, validate_archive_batch
 from tools import archive_protocol as protocol
 from tools.archive_engines import EngineCacheError, copy_for_attempt, verify_attempt
@@ -162,6 +162,7 @@ def execute(spec):
     yolo_batch = archive_yolo_batch(spec.get('yolo_batch', 1))
     read_ahead = archive_read_ahead(spec.get('read_ahead', False), yolo_batch,
                                    spec.get('video_decode_backend', 'opencv'))
+    read_ahead_start = archive_read_ahead_start(spec.get('read_ahead_start', 'early'), read_ahead)
     stop = Event()
     lease_lost = Event()
     lock = None
@@ -281,7 +282,7 @@ def execute(spec):
         if yolo_batch == 4:
             options['yolo_batch'] = yolo_batch
         if read_ahead:
-            options['read_ahead'] = True
+            options.update(read_ahead=True, read_ahead_start=read_ahead_start)
         if cfg.REID_TENSORRT_FP16:
             options.update(onnx_audit_dir=attempt, onnx_cache_root=root / "tensorrt")
         cache_root = os.getenv('ARCHIVE_TENSORRT_CACHE_ROOT')
