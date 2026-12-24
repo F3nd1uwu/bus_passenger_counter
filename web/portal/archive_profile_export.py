@@ -42,7 +42,8 @@ def yolo_summary(groups):
 
 def attempt_profile(path, identity):
     from core.archive_profile import (VERSION, PARENTS, STAGES, COUNTS, DETAILS, PHASES, SCENES, SCENE_STAGES,
-                                      add_metrics, add_counts, add_groups)
+                                      add_metrics, add_counts, add_groups, add_read_ahead)
+    from core.archive_read_ahead import COUNTERS as READ_AHEAD_COUNTERS, DEPTH, PARALLEL_STAGES
 
     total = read(path.parent / 'profile.json')
     if not total or total.get('version') != VERSION:
@@ -53,6 +54,7 @@ def attempt_profile(path, identity):
     stages = {}
     total_counts, total_scenes, total_batches, phases = {}, {}, {}, {}
     total_yolo = {}
+    total_read_ahead = {}
     offset = 0
     coverage = []
     with path.open(encoding='utf-8') as stream:
@@ -79,6 +81,14 @@ def attempt_profile(path, identity):
                 raise ValueError('inconsistent window FPS')
             stats = metrics(row['stages'], STAGES)
             add_metrics(stages, stats)
+            ahead = row.get('read_ahead')
+            parallel = set()
+            if ahead is not None:
+                if (set(ahead) != set(READ_AHEAD_COUNTERS) or not all(map(integer, ahead.values()))
+                        or ahead['max_depth'] > DEPTH or ahead['applied'] != row['frames']):
+                    raise ValueError('invalid NVDEC read-ahead counters')
+                add_read_ahead(total_read_ahead, ahead)
+                parallel = set(PARALLEL_STAGES) & stats.keys()
             yolo = row.get('yolo_batches', {})
             if yolo:
                 if (any(not YOLO_KEY.fullmatch(key) or ((key.split(':')[1] == '4') != key.endswith(':full'))
@@ -114,19 +124,22 @@ def attempt_profile(path, identity):
             add_counts(phases.setdefault(row['phase'], {}), dict(duration_ns=duration, frames=row['frames'],
                                                                 warmup_frames=row['warmup_frames']))
             exclusive = {key: max(0, pair[1] - sum(stats.get(child, (0, 0))[1] for child in PARENTS.get(key, ())))
-                         for key, pair in stats.items()}
+                         for key, pair in stats.items() if key not in parallel}
             children = {child for parent in stats for child in PARENTS.get(parent, ())}
-            remainder = max(0, duration - sum(pair[1] for key, pair in stats.items() if key not in children))
+            remainder = max(0, duration - sum(pair[1] for key, pair in stats.items() if key not in children | parallel))
             safe = {key: row[key] for key in ('phase', 'start_ns', 'end_ns', 'start_utc', 'end_utc', 'frames',
                     'warmup_frames', 'fps', 'stages', 'counts', 'scenes', 'reid_batches')}
             safe.update({key: row[key] if integer(row[key]) else None for key in ('first_frame', 'last_frame', 'first_count')})
             if yolo:
                 safe.update(yolo_batches=yolo, scene_yolo_time='equal share of batch host time')
+            if ahead is not None:
+                safe.update(read_ahead=ahead, parallel_stages=sorted(parallel))
             rows.append(dict(identity, **safe, exclusive_ns=exclusive, remainder_ns=remainder,
                              clock_read_fps=counts.get('clock_frames_read', 0)*1e9/duration))
     if (not rows or len(rows) != total.get('windows') or stages != total.get('stages')
             or total_counts != total.get('counts') or total_scenes != total.get('scenes') or total_batches != total.get('reid_batches')
             or total_yolo != total.get('yolo_batches', {})
+            or total_read_ahead != total.get('read_ahead', {})
             or any(sum(row[key] for row in rows) != total.get(key) for key in ('frames', 'warmup_frames'))):
         raise ValueError('window sums differ from attempt totals')
     details = {}
@@ -142,11 +155,14 @@ def attempt_profile(path, identity):
                    phases=phases, details=details)
     if total_yolo:
         attempt.update(yolo_batches=total_yolo, yolo_summary=yolo_summary(total_yolo))
+    if total_read_ahead:
+        attempt.update(read_ahead=total_read_ahead, parallel_stages=sorted(set(PARALLEL_STAGES) & stages.keys()))
     return attempt, rows, coverage
 
 
 def profiles_for(root, report):
-    from core.archive_profile import VERSION
+    from core.archive_profile import VERSION, add_metrics, add_read_ahead
+    from core.archive_read_ahead import DEPTH
 
     job = report['id']
     attempts, windows, issues, ranges = [], [], [], []
@@ -165,15 +181,23 @@ def profiles_for(root, report):
             continue
         attempt['settings'] = {key: raw['settings'][key] for key in
             ('release', 'capacity', 'cpu_budget', 'cpu_max', 'memory_max', 'threads', 'profile', 'inference',
-             'decoder', 'frame_stride', 'yolo_fp16', 'reid_fp16', 'profiling', 'yolo_batch') if key in raw['settings']}
+             'decoder', 'frame_stride', 'yolo_fp16', 'reid_fp16', 'profiling', 'yolo_batch', 'read_ahead')
+            if key in raw['settings']}
         if attempt['settings'].get('yolo_batch') == 4 and raw.get('stage') != 'clock':
             outcome = read(path.parent / 'result.json').get('outcome')
             session = attempt.get('yolo_summary', {})
-            maximum_read_ahead = 0 if outcome == 'succeeded' else 4
+            maximum_read_ahead = 0 if outcome == 'succeeded' else DEPTH
             for scope, field in (('count', 'frames'), ('replay', 'warmup_frames')):
                 excess = session.get(scope, {}).get('frames', 0) - attempt[field]
                 if not 0 <= excess <= maximum_read_ahead:
                     issues.append(f'{marker}: YOLO {scope} inputs do not cover applied frames')
+            if attempt['settings'].get('read_ahead') is True:
+                ahead = attempt.get('read_ahead', {})
+                applied = attempt['frames'] + attempt['warmup_frames']
+                transferred, decoded = ahead.get('transferred', 0), ahead.get('read', 0)
+                if not (0 <= decoded - transferred <= maximum_read_ahead
+                        and 0 <= transferred - applied <= maximum_read_ahead):
+                    issues.append(f'{marker}: read-ahead counters do not cover applied and replayed frames')
         attempts.append(attempt)
         windows.extend(rows)
         ranges.extend(coverage)
@@ -193,9 +217,13 @@ def profiles_for(root, report):
     result = dict(job=job, version=VERSION, unique_covered_frames=covered, expected_frames=expected,
                   attempts=sorted(attempts, key=lambda a: a['attempt']), issues=issues)
     yolo = {}
-    from core.archive_profile import add_metrics
+    ahead = {}
     for attempt in attempts:
         add_metrics(yolo, attempt.get('yolo_batches', {}))
+        if 'read_ahead' in attempt:
+            add_read_ahead(ahead, attempt['read_ahead'])
     if yolo:
         result['yolo_summary'] = yolo_summary(yolo)
+    if ahead:
+        result['read_ahead'] = ahead
     return result, windows

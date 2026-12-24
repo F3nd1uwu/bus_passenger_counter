@@ -80,9 +80,12 @@ class VideoSource:
         self.last_read_index = None
         self.last_video_seconds = -1.0
         self.archive_profile = None
+        self.cancel_read = None
 
     def _open(self):
         self.cap = open_capture(self.source, self.cfg.VIDEO_DECODE_BACKEND)
+        if self.cancel_read is not None and self.cfg.VIDEO_DECODE_BACKEND == 'nvdec':
+            self.cap.cancel_read = self.cancel_read
         fps = self.cap.get(cv2.CAP_PROP_FPS)
         if math.isfinite(fps) and fps > 0:
             self.fps = fps

@@ -182,6 +182,8 @@ def write_batch(output, jobs, state, db, revision, *, require_profile=False, pro
             issues.append('Processing began before the last upload became ready')
         batch4 = any(attempt.get('settings', {}).get('yolo_batch') == 4 for report in reports
                      for attempt in report['attempts'])
+        read_ahead = any(attempt.get('settings', {}).get('read_ahead') is True for report in reports
+                         for attempt in report['attempts'])
         probe_seconds = None
         if batch4:
             from .archive_profile_export import integer
@@ -232,6 +234,8 @@ def write_batch(output, jobs, state, db, revision, *, require_profile=False, pro
             summary['profile_complete'] = not profile_issues
         if batch4:
             summary.update(yolo_batch=4, yolo_probe_seconds=probe_seconds)
+        if read_ahead:
+            summary['read_ahead'] = True
         add(archive, 'summary.json', encode(summary))
         add(archive, 'jobs.json', encode(reports))
         add(archive, 'checkpoints.json', encode([dict(job=row['id'], **row['checkpoint']) for row in reports]))

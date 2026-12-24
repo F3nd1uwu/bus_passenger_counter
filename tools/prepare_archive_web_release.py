@@ -73,6 +73,11 @@ def prepare(live, staged, *, fresh=False):
         if yolo_batch not in ('1', '4'):
             raise ValueError('Use ARCHIVE_YOLO_BATCH=1 or ARCHIVE_YOLO_BATCH=4')
         updates['ARCHIVE_YOLO_BATCH'] = yolo_batch
+    read_ahead = os.environ.get('ARCHIVE_READ_AHEAD')
+    if read_ahead is not None:
+        if read_ahead not in ('0', '1'):
+            raise ValueError('Use ARCHIVE_READ_AHEAD=0 or ARCHIVE_READ_AHEAD=1')
+        updates['ARCHIVE_READ_AHEAD'] = read_ahead
     if fresh:
         reset_id = datetime.now(timezone.utc).strftime('bus-counter-reset-%Y%m%dT%H%M%S%fZ').lower()
         updates.update(ARCHIVE_RESET_ID=reset_id, ARCHIVE_TENSORRT_MAX_WORKERS='3', ARCHIVE_THREADS_PER_WORKER='1',
@@ -93,6 +98,12 @@ def prepare(live, staged, *, fresh=False):
             raise ValueError('The Compose override did not apply ARCHIVE_PROFILE')
         if yolo_batch is not None and new['services']['archive_scheduler']['environment'].get('ARCHIVE_YOLO_BATCH') != yolo_batch:
             raise ValueError('The Compose override did not apply ARCHIVE_YOLO_BATCH')
+        effective = new['services']['archive_scheduler']['environment']
+        if read_ahead is not None and effective.get('ARCHIVE_READ_AHEAD') != read_ahead:
+            raise ValueError('The Compose override did not apply ARCHIVE_READ_AHEAD')
+        if effective.get('ARCHIVE_READ_AHEAD') == '1' and (
+                effective.get('ARCHIVE_YOLO_BATCH'), effective.get('ARCHIVE_VIDEO_DECODE_BACKEND')) != ('4', 'nvdec'):
+            raise ValueError('ARCHIVE_READ_AHEAD=1 requires NVDEC and ARCHIVE_YOLO_BATCH=4')
     except BaseException:
         if previous is None:
             env_path.unlink()
