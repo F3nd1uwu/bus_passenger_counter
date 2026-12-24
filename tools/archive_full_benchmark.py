@@ -23,7 +23,7 @@ EXPECTED = dict(zip(("CAM_DOOR_01", "CAM_DOOR_02", "CAM_DOOR_03", "CAM_DOOR_04")
 TARGET_SECONDS = 3890
 IMAGE = "bus-passenger-counter-archive:a2000-tensorrt-fp16"
 MAX_ATTEMPTS = 3
-OVERLAYS = ("config/settings.py", "core/archive_profile.py", "core/service.py", "core/detector.py", "core/onnx_runtime.py",
+OVERLAYS = ("config/settings.py", "core/archive_profile.py", "core/yolo_batch.py", "core/service.py", "core/detector.py", "core/onnx_runtime.py",
             "core/reid.py", "tools/archive_worker.py", "tools/evaluate_clip.py",
             "tools/archive_tensorrt_ab.py", "tools/archive_full_benchmark.py")
 

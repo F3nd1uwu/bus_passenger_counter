@@ -5,7 +5,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from uuid import uuid4
+from uuid import UUID, uuid4
 from unittest.mock import patch
 
 import cv2
@@ -298,6 +298,106 @@ class PostgresTests(unittest.TestCase):
             with self.db.get_cursor() as cur:
                 cur.execute('SELECT COUNT(*),SUM(total_passengers) FROM daily_passenger_traffic WHERE bus_id=%s',(self.bus,))
                 self.assertEqual(tuple(map(int,cur.fetchone())), (2,2))
+
+    def test_yolo_batches_replay_last_applied_checkpoint_and_preserve_crossings(self):
+        from datetime import timedelta
+        from types import SimpleNamespace
+        from core.archive_profile import ArchiveProfile
+        from core.service import configuration_key
+        from core.video_source import VideoFrame
+
+        class Reader:
+            fps, total_frames = 10, 6
+            read_until = 0
+
+            def __init__(self, _cfg, start, resume_frame, **_kwargs):
+                self.index = resume_frame
+                self.start = start
+                self.eof = False
+                self.buffer = np.zeros((100, 100, 3), np.uint8)
+
+            def read(self):
+                i = self.index
+                if i == self.total_frames:
+                    self.eof = True
+                    return None
+                self.index += 1
+                type(self).read_until = self.index
+                self.buffer.fill((20, 20, 50, 80, 80, 80)[i])
+                return VideoFrame(self.buffer, self.start + timedelta(seconds=i/10), i, i == 0, i/10)
+
+            def close(self):
+                pass
+
+        class Detector:
+            fail_once = False
+            frame_profile = (1, {})
+
+            def __init__(self, *_args, **_kwargs):
+                self.reid = SimpleNamespace(onnx_audit={}, session=None)
+                self.seen = 0
+
+            def reset(self):
+                pass
+
+            def detect(self, frame):
+                y = int(frame[0, 0, 0])
+                return [Detection(1, (40, y-10, 60, y+10), 1, np.array([1, 0]), 0)]
+
+            def predict_appearance(self, images):
+                self.expected_batch = len(images)
+                return [SimpleNamespace(speed={}, marker=int(frame[0, 0, 0])) for frame in images], 120
+
+            def apply_appearance(self, frame, result, _elapsed, *, shared):
+                if result.marker != frame[0, 0, 0] or not shared:
+                    raise AssertionError('Batch frame and post-NMS result are out of sequence')
+                self.seen += 1
+                if self.seen == 3 and type(self).fail_once:
+                    type(self).fail_once = False
+                    raise RuntimeError('interrupted inside batch')
+                return self.detect(frame)
+
+            def tensorrt_audit(self, _sizes=()):
+                return {}
+
+        def result_rows():
+            with self.db.get_cursor() as cur:
+                cur.execute('SELECT event_type,counted,reason,traffic_date,detected_at,track_id '
+                            'FROM raw_passenger_events WHERE bus_id=%s ORDER BY id', (self.bus,))
+                return cur.fetchall()
+
+        def checkpoint(path):
+            store = LocalStore(path)
+            try:
+                return store.load()['payload']
+            finally:
+                store.close()
+
+        with tempfile.TemporaryDirectory() as work, patch('core.service.PersonDetector', Detector), \
+                patch('core.service.VideoSource', Reader), patch('core.counter_engine.uuid4', return_value=UUID(int=1)):
+            root = Path(work)
+            cfg = replace(self._service_config(root), MODEL_PATH='models/candidates/person_test2_v2.onnx',
+                          REID_MODEL_PATH='models/person_reid.onnx', VEST_MODEL_PATH='models/candidates/work_vest_v4.onnx',
+                          TRACKING_MODE='appearance', ONNX_INFERENCE_BACKEND='cuda', VIDEO_DECODE_BACKEND='nvdec',
+                          YOLO_TENSORRT_FP16=1, REID_TENSORRT_FP16=1, CHECKPOINT_INTERVAL_SEC=1000)
+            self.source_key = configuration_key(cfg)
+            options = dict(onnx_audit_dir=root, onnx_cache_root=root, onnx_cache_guard=lambda: None)
+            run(cfg, **options)
+            baseline, events = checkpoint(cfg.STATE_PATH), result_rows()
+            self.assertTrue(events)
+            self.tearDown()
+            cfg = replace(cfg, STATE_PATH=str(root / 'batch.sqlite3'))
+            Detector.fail_once = True
+            with self.assertRaisesRegex(RuntimeError, 'inside batch'):
+                run(cfg, **options, yolo_batch=4)
+            self.assertEqual(Reader.read_until, 4)
+            self.assertEqual(checkpoint(cfg.STATE_PATH)['next_frame'], 1)
+            profile = ArchiveProfile(root / 'windows.jsonl')
+            run(cfg, **options, yolo_batch=4, profile=profile)
+            measured = profile.finish()
+            self.assertEqual((measured['frames'], measured['warmup_frames']), (5, 1))
+            self.assertEqual(checkpoint(cfg.STATE_PATH), baseline)
+            self.assertEqual(result_rows(), events)
 
     def test_file_replays_unsaved_frames_with_long_checkpoint_interval(self):
         class InterruptedDetector:

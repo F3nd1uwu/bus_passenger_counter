@@ -303,6 +303,100 @@ bash -ec '
 '
 ```
 
+### Пакет YOLO из четырёх кадров на A2000
+
+`ARCHIVE_YOLO_BATCH=4` включает пакетный YOLO TensorRT для архивного `test2` с NVDEC, `FRAME_STRIDE=1` и профилированием для выгрузки. По умолчанию используется `ARCHIVE_YOLO_BATCH=1`. ReID, ассоциация треков, жилетка и события применяются последовательно по исходным кадрам. На границах времени, восстановления и при EOF возможен неполный пакет. Размеры входа модели контролируются при фактическом вызове сессии. Профиль TensorRT фиксирует `min=1`, `opt=4`, `max=4` по оси batch и сохраняет прямоугольный letterbox Ultralytics.
+
+1. В SSH обновите существующий checkout. Дождитесь свежего статуса без активных задач. У каждого замера своя резервная копия окружения, её путь выведет команда. Отдельные тома используются для БД, истории кабинета и состояния задач. CDI остаётся последним, видео и кеши движков используют прежние тома.
+
+   ```bash
+   cd /opt/bus-passenger-counter
+   bash -e <<'BASH'
+   test "$(git branch --show-current)" = server
+   docker compose exec -T archive_scheduler python -c 'import json,time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); age=time.time()-s["updated"]; print(s, "age_s", round(age,1)); raise SystemExit(s["active"] != 0 or not 0 <= age < 30)'
+   docker compose stop archive_scheduler
+   git pull --ff-only origin server
+   python3 -m tools.verify_release
+   backup=$(mktemp .env.before-yolo-batch4.XXXXXX)
+   cat .env > "$backup"
+   printf '%s\n' "$backup" > /root/bus-counter-yolo-batch4-env.path
+   ARCHIVE_PROFILE=1 ARCHIVE_YOLO_BATCH=4 python3 -m tools.prepare_archive_web_release --fresh
+   BASH
+   ```
+
+2. Соберите образы и прогрейте движки. Прогрев проверяет реальное исполнение TensorRT для входов 1, 2, 3 и 4, затем повторяет их с готовым кешем и проверяет хеши. Движок OSNet берётся из совместимого кеша batch=1, когда он доступен.
+
+   ```bash
+   cd /opt/bus-passenger-counter
+   warm="bus-counter-yolo-batch4-warm-$(date -u +%Y%m%dT%H%M%SZ)"
+   nohup bash -ec '
+   docker compose build web archive_scheduler
+   docker compose run --no-deps -T --name "$1" archive_scheduler python -m tools.archive_engines
+   echo WARM_OK
+   ' _ "$warm" </dev/null > /root/bus-counter-yolo-batch4-warm.log 2>&1 &
+   tail -f /root/bus-counter-yolo-batch4-warm.log
+   ```
+
+3. После `WARM_OK` переключите сайт на тестовую БД. Войдите под созданным администратором, добавьте тестовый автобус и загрузите 16.11.2026 → CAM_DOOR_01, 20.11.2026 → CAM_DOOR_02, 21.11.2026 → CAM_DOOR_03. Прежняя история кабинета вновь станет доступна при возврате к сохранённому окружению.
+
+   ```bash
+   cd /opt/bus-passenger-counter
+   grep -qx WARM_OK /root/bus-counter-yolo-batch4-warm.log &&
+   docker compose stop web &&
+   docker compose up -d --wait postgres &&
+   docker compose run --rm --no-deps -T web_setup &&
+   docker compose up -d --wait web caddy &&
+   docker compose exec web python manage_web.py createsuperuser
+   ```
+
+4. Когда все загрузки будут готовы, запустите проверку и очередь одним фоновым блоком. Проверка берёт до 32 одинаковых кадров из второй готовой загрузки, сравнивает YOLO после NMS на одном готовом движке, пишет только агрегаты в состояние выгрузки. Время подготовки пробы хранится отдельно. Обе штатные метрики от старта и от READY сохраняются. Если нужна другая точка в записи, добавьте `--probe-start НОМЕР_КАДРА` к `--probe-yolo`.
+
+   ```bash
+   cd /opt/bus-passenger-counter
+   nohup bash -ec '
+   docker compose exec -T web python manage_web.py export_archive_three --ready
+   docker compose run --rm --no-deps -T archive_scheduler python manage_web.py export_archive_three --probe-yolo
+   docker compose up -d --no-deps --wait archive_scheduler
+   docker compose exec -T archive_scheduler python -c "import json; from pathlib import Path; s=json.loads(Path(\"/app/webstate/dispatcher.json\").read_text()); print(s); raise SystemExit(not (s[\"capacity\"] == 3 and s[\"profiling\"] and s[\"yolo_batch\"] == 4))"
+   ' </dev/null > /root/bus-counter-yolo-batch4-start.log 2>&1 &
+   tail -f /root/bus-counter-yolo-batch4-start.log
+   ```
+
+   Фактические вызовы по четыре кадра появятся в `profile-windows.jsonl` после первых окон подсчёта. Из SSH проверьте `docker compose exec -T archive_scheduler sh -c 'grep -o "\"count:4:full\": *\[[^]]*\]" /app/state/jobs/*/*/profile-windows.jsonl | head'`. Полный непрерывный проход даёт 80 180, 89 941, 96 357 вызовов для трёх видео без кадров восстановления. Проверяйте число обработанных кадров и причины дополнительных хвостов по профилю.
+
+5. После обработки выгрузите один архив. `yolo_batch_probe.json` содержит сравнение боксов, классов и confidence. `profile.json` и `profile_windows.jsonl` содержат реальные вызовы и оценку распределения времени YOLO по сценам. Сохраните тот же архив при неполном профиле.
+
+   ```bash
+   cd /opt/bus-passenger-counter
+   out=$(mktemp /root/a2000-yolo-batch4-XXXXXX.tar.gz)
+   docker compose exec -T archive_scheduler python manage_web.py export_archive_three --require-profile > "$out"
+   printf 'Код экспорта: %s\nАрхив: %s\n' "$?" "$out"
+   tar -tzf "$out"
+   tar -xOzf "$out" summary.json
+   ```
+
+   В Windows PowerShell вставьте полный путь с сервера.
+
+   ```powershell
+   $archive = Read-Host "Путь к архиву на сервере"
+   scp "root@5.188.159.38:$archive" "$env:USERPROFILE\Downloads"
+   ```
+
+6. После выгрузки верните batch=1 и прежний кабинет. Остановка требует свежего `active=0`. Тестовые тома остаются доступны.
+
+   ```bash
+   cd /opt/bus-passenger-counter
+   bash -e <<'BASH'
+   backup=$(cat /root/bus-counter-yolo-batch4-env.path)
+   test -f "$backup"
+   docker compose exec -T archive_scheduler python -c 'import json,time; from pathlib import Path; s=json.loads(Path("/app/webstate/dispatcher.json").read_text()); age=time.time()-s["updated"]; print(s, "age_s", round(age,1)); raise SystemExit(s["active"] != 0 or not 0 <= age < 30)'
+   docker compose stop archive_scheduler web
+   cp -p "$backup" .env
+   ARCHIVE_YOLO_BATCH=1 python3 -m tools.prepare_archive_web_release
+   docker compose up -d --wait postgres web caddy archive_scheduler
+   BASH
+   ```
+
 ### Обновление с сохранением БД
 
 Дождитесь `active=0` и сохраните PostgreSQL, служебную SQLite и приватные файлы окружения. Сохраняйте исходное имя проекта, список слоёв Compose, тома и сертификаты Caddy. В Git-каталоге ветки `server` используйте `git pull --ff-only origin server`. Для установки без `.git` скачайте и проверьте релиз в отдельном каталоге, затем перенесите в рабочий каталог файлы из `git archive`. Проверьте рабочую копию командой `python3 -m tools.verify_release`.

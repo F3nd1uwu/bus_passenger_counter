@@ -121,6 +121,41 @@ class QueueTests(TestCase):
                 data = archive.extractfile('profile_windows.jsonl').read()
                 self.assertEqual(sum(json.loads(line)['frames'] for line in data.splitlines()), 36)
                 self.assertNotIn(b'private-lease-token', data)
+            for job in selected:
+                path = root / str(job.pk) / 'private-lease-token'
+                protocol.write(path / 'attempt.json', dict(run=1, stage='count', settings=dict(profiling=True, yolo_batch=4)))
+                (path / 'profile-windows.jsonl').unlink()
+                profile = ArchiveProfile(path / 'profile-windows.jsonl')
+                profile.details['resume_count'] = 0
+                profile.switch('count')
+                for start in range(0, 12, 4):
+                    profile.yolo_batch(4, 'full', False, 120, {})
+                    for frame in range(start, start+4):
+                        profile.frame(frame, frame, profile.started, 0, {'yolo': (0, 30)})
+                protocol.write(path / 'profile.json', profile.finish())
+            complete, archive = make_archive(require_profile=True)
+            with archive:
+                self.assertFalse(complete)
+                self.assertTrue(any('Missing batch 4 probe' in issue for issue in
+                                    json.load(archive.extractfile('summary.json'))['issues']))
+            from tools.archive_yolo_probe import METRICS
+            ready = max(job.upload.updated_at.timestamp() for job in selected)
+            protocol.write(root / 'yolo-batch-probe.json', dict(job=selected[1].pk, jobs=[job.pk for job in selected],
+                release='c'*40, generation='warm', started_at=ready, finished_at=ready+.1, duration_ns=100_000_000,
+                first_frame=100, last_frame=107, frames=8, timed_frames=4, predict_1_ns=8, predict_4_ns=4,
+                requested_start=100, scout_frames=1, detections=dict.fromkeys(METRICS, 0),
+                verified_input_shapes=[[1, 3, 480, 640], [4, 3, 480, 640]], private='never-export'))
+            complete, archive = make_archive(require_profile=True)
+            with archive:
+                self.assertTrue(complete)
+                summary = json.load(archive.extractfile('summary.json'))
+                self.assertTrue(summary['profile_complete'])
+                self.assertEqual(summary['yolo_probe_seconds'], .1)
+                probe = json.load(archive.extractfile('yolo_batch_probe.json'))
+                self.assertIn('No people', probe['limitation'])
+                self.assertNotIn('private', probe)
+                profiles = json.load(archive.extractfile('profile.json'))['jobs']
+                self.assertEqual([job['yolo_summary']['count']['runs'] for job in profiles], [3, 3, 3])
 
     def test_scheduler_records_cpu_and_gpu_with_current_job_progress(self):
         from .scheduler import Scheduler

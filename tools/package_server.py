@@ -22,6 +22,7 @@ FILES = {
     'docker-compose.archive-gpu.yml', 'docker-compose.archive-tensorrt.yml',
     'docker-compose.archive-fresh.yml', 'tools/prepare_archive_web_release.py', 'tools/switch_archive_web_release.sh',
     'tools/archive_protocol.py', 'tools/archive_resources.py', 'tools/archive_worker.py', 'tools/archive_engines.py',
+    'tools/archive_yolo_probe.py',
     'tools/check_archive_cuda.py',
     'manage_web.py', 'requirements-web.txt', 'web.env.example',
     'tools/setup_web_env.py', 'tools/setup_web_database.py',

@@ -68,6 +68,11 @@ def prepare(live, staged, *, fresh=False):
         if profiling not in ('0', '1'):
             raise ValueError('Use ARCHIVE_PROFILE=0 or ARCHIVE_PROFILE=1 to configure profiling')
         updates['ARCHIVE_PROFILE'] = profiling
+    yolo_batch = os.environ.get('ARCHIVE_YOLO_BATCH')
+    if yolo_batch is not None:
+        if yolo_batch not in ('1', '4'):
+            raise ValueError('Use ARCHIVE_YOLO_BATCH=1 or ARCHIVE_YOLO_BATCH=4')
+        updates['ARCHIVE_YOLO_BATCH'] = yolo_batch
     if fresh:
         reset_id = datetime.now(timezone.utc).strftime('bus-counter-reset-%Y%m%dT%H%M%S%fZ').lower()
         updates.update(ARCHIVE_RESET_ID=reset_id, ARCHIVE_TENSORRT_MAX_WORKERS='3', ARCHIVE_THREADS_PER_WORKER='1',
@@ -86,6 +91,8 @@ def prepare(live, staged, *, fresh=False):
         check_config(old, new, reset_id if fresh else None)
         if profiling is not None and new['services']['archive_scheduler']['environment'].get('ARCHIVE_PROFILE') != profiling:
             raise ValueError('The Compose override did not apply ARCHIVE_PROFILE')
+        if yolo_batch is not None and new['services']['archive_scheduler']['environment'].get('ARCHIVE_YOLO_BATCH') != yolo_batch:
+            raise ValueError('The Compose override did not apply ARCHIVE_YOLO_BATCH')
     except BaseException:
         if previous is None:
             env_path.unlink()

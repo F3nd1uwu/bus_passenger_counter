@@ -2,6 +2,7 @@
 from collections import Counter
 import json
 import logging
+from math import isfinite
 from time import perf_counter_ns, time
 
 
@@ -63,6 +64,7 @@ class ArchiveProfile:
         self.total_counts = {}
         self.total_scenes = {}
         self.total_batches = {}
+        self.total_yolo = {}
         self.total_frames = self.total_warmup = self.windows = 0
         self.error = None
         self.reid = None
@@ -74,6 +76,7 @@ class ArchiveProfile:
         self.stages = {}
         self.counts = Counter()
         self.scenes = {}
+        self.yolo = {}
         self.frames = self.warmup = 0
         self.first = self.last = self.first_count = None
 
@@ -94,7 +97,7 @@ class ArchiveProfile:
         self.flush()
         self.phase = phase
 
-    def frame(self, index, ordinal, started, detections=None, stages=None):
+    def frame(self, index, ordinal, started, detections=None, stages=None, *, extra_ns=0, flush=True):
         self.first = index if self.first is None else self.first
         self.last = index
         if ordinal is None:
@@ -106,8 +109,22 @@ class ArchiveProfile:
             if detections is not None:
                 scene = SCENES[0 if detections == 0 else 1 if detections == 1 else 2 if detections <= 4 else 3]
                 add_metrics(self.scenes.setdefault(scene, {}),
-                            dict(stages, frame=(1, perf_counter_ns() - started)))
-        self.maybe_flush()
+                            dict(stages, frame=(1, perf_counter_ns() - started + extra_ns)))
+        if flush:
+            self.maybe_flush()
+
+    def yolo_stages(self, speed, size=1):
+        for name in ('preprocess', 'inference', 'postprocess'):
+            value = speed.get(name)
+            if isinstance(value, (int, float)) and isfinite(value) and value >= 0:
+                self.add('yolo_' + name, round(value * size * 1_000_000))
+
+    def yolo_batch(self, size, reason, warmup, elapsed, speed):
+        key = f'{"replay" if warmup else "count"}:{size}:{reason}'
+        add_metrics(self.yolo, {key: (1, elapsed)})
+        self.add('detector', elapsed, 0)
+        self.add('yolo', elapsed)
+        self.yolo_stages(speed, size)
 
     def maybe_flush(self):
         now = perf_counter_ns()
@@ -147,6 +164,9 @@ class ArchiveProfile:
                    frames=self.frames, warmup_frames=self.warmup, first_frame=self.first, last_frame=self.last,
                    first_count=self.first_count, fps=self.frames*1e9/duration, stages=self.stages,
                    counts=self.counts, scenes=self.scenes, reid_batches=batches)
+        if self.yolo:
+            row['yolo_batches'] = self.yolo
+            add_metrics(self.total_yolo, self.yolo)
         add_metrics(self.totals, self.stages)
         add_counts(self.total_counts, self.counts)
         add_groups(self.total_scenes, self.scenes, add_metrics)
@@ -166,6 +186,9 @@ class ArchiveProfile:
 
     def finish(self):
         self.flush()
-        return dict(version=VERSION, windows=self.windows, frames=self.total_frames, warmup_frames=self.total_warmup,
-                    stages=self.totals, counts=self.total_counts, scenes=self.total_scenes,
-                    reid_batches=self.total_batches, details=self.details, error=self.error)
+        total = dict(version=VERSION, windows=self.windows, frames=self.total_frames, warmup_frames=self.total_warmup,
+                     stages=self.totals, counts=self.total_counts, scenes=self.total_scenes,
+                     reid_batches=self.total_batches, details=self.details, error=self.error)
+        if self.total_yolo:
+            total['yolo_batches'] = self.total_yolo
+        return total
